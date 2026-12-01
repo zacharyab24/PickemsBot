@@ -112,6 +112,14 @@ func deferPublic(session DiscordSession, i *discordgo.Interaction) error {
 	})
 }
 
+// deferEphemeral is deferPublic, but only visible to the invoking user.
+func deferEphemeral(session DiscordSession, i *discordgo.Interaction) error {
+	return session.InteractionRespond(i, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
+		Data: &discordgo.InteractionResponseData{Flags: discordgo.MessageFlagsEphemeral},
+	})
+}
+
 // failDeferredPrivately replaces a public deferred response with an ephemeral
 // msg. A deferred response's visibility can't be changed, so it's deleted and
 // msg is sent as an ephemeral followup.
