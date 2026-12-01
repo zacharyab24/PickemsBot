@@ -110,17 +110,23 @@ func (b *Bot) checkInteractionHandler(session DiscordSession, i *discordgo.Inter
 }
 
 func (b *Bot) setInteractionHandler(session DiscordSession, i *discordgo.InteractionCreate) {
+	// Defer before the DB calls - they may exceed Discord's 3s response window.
+	if err := deferEphemeral(session, i.Interaction); err != nil {
+		b.logger().Error("failed to defer set", "error", fmt.Errorf("setInteractionHandler: %w", err))
+		return
+	}
+
 	info, err := b.APIPtr.GetTournamentInfo(context.Background(), i.GuildID, i.ChannelID)
 	if err != nil {
 		b.logger().Error("failed to get tournament info", "error", fmt.Errorf("setInteractionHandler: %w", err))
-		respondError(session, i.Interaction, "An error occurred loading the tournament.")
+		b.finalizeDeferred(session, i.Interaction, "setInteractionHandler", "An error occurred loading the tournament.")
 		return
 	}
 
 	teams, err := b.APIPtr.GetTeams(context.Background(), i.GuildID, i.ChannelID)
 	if err != nil {
 		b.logger().Error("failed to get teams", "error", fmt.Errorf("setInteractionHandler: %w", err))
-		respondError(session, i.Interaction, "An error occurred loading the team list.")
+		b.finalizeDeferred(session, i.Interaction, "setInteractionHandler", "An error occurred loading the team list.")
 		return
 	}
 
@@ -162,10 +168,10 @@ func (b *Bot) setInteractionHandler(session DiscordSession, i *discordgo.Interac
 	default:
 		if info.SupportsPredictions {
 			b.logger().Error("format supports predictions but has no /set UI case", "format", info.Format)
-			respondError(session, i.Interaction, "An error occurred loading the prediction form for this tournament format.")
+			b.finalizeDeferred(session, i.Interaction, "setInteractionHandler", "An error occurred loading the prediction form for this tournament format.")
 			return
 		}
-		respondError(session, i.Interaction, app.FormatNotSupportedMessage(info.Format))
+		b.finalizeDeferred(session, i.Interaction, "setInteractionHandler", app.FormatNotSupportedMessage(info.Format))
 		return
 	}
 
@@ -178,15 +184,12 @@ func (b *Bot) setInteractionHandler(session DiscordSession, i *discordgo.Interac
 	b.setPredictionState[stateKey] = setPredictionSession{format: tournament.Kind(info.Format), selections: make(map[string][]string)}
 	b.setPredictionMu.Unlock()
 
-	if err := session.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Flags:      discordgo.MessageFlagsEphemeral,
-			Content:    fmt.Sprintf("Set your Pick'Ems for **%s** - %s", info.TournamentName, info.Round),
-			Components: rows,
-		},
+	content := fmt.Sprintf("Set your Pick'Ems for **%s** - %s", info.TournamentName, info.Round)
+	if _, err := session.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{
+		Content:    &content,
+		Components: &rows,
 	}); err != nil {
-		b.logger().Error("failed to respond to set interaction", "error", fmt.Errorf("setInteractionHandler: %w", err))
+		b.logger().Error("failed to edit set response", "error", fmt.Errorf("setInteractionHandler: %w", err))
 	}
 }
 

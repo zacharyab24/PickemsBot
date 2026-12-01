@@ -314,10 +314,10 @@ func TestSetInteractionHandler_UnsupportedFormat_ShowsFriendlyMessage(t *testing
 
 	bot.setInteractionHandler(session, makeCommandInteraction("set"))
 
-	if len(session.SentInteractions) != 1 {
-		t.Fatalf("expected 1 interaction response, got %d", len(session.SentInteractions))
+	if len(session.EditedResponses) != 1 {
+		t.Fatalf("expected 1 edited response, got %d", len(session.EditedResponses))
 	}
-	content := session.SentInteractions[0].Response.Data.Content
+	content := session.EditedResponses[0]
 	if !strings.Contains(content, "Predictions are not supported for this tournament format (double-elimination)") {
 		t.Errorf("expected friendly format-not-supported message naming the format, got %q", content)
 	}

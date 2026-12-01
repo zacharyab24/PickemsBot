@@ -52,6 +52,22 @@ func selectMenuIDs(rows []discordgo.MessageComponent) []string {
 	return ids
 }
 
+// setForm checks /set was acked with an ephemeral defer and returns the form's rows.
+func setForm(t *testing.T, session *MockDiscordSession) []discordgo.MessageComponent {
+	t.Helper()
+	ack := onlyResponse(t, session)
+	if session.SentInteractions[0].Response.Type != discordgo.InteractionResponseDeferredChannelMessageWithSource {
+		t.Errorf("expected /set to be deferred, got %v", session.SentInteractions[0].Response.Type)
+	}
+	if ack == nil || ack.Flags&discordgo.MessageFlagsEphemeral == 0 {
+		t.Error("expected the /set form to be ephemeral")
+	}
+	if len(session.Edits) != 1 || session.Edits[0].Components == nil {
+		t.Fatalf("expected the deferred response to be edited with the form, got %+v", session.Edits)
+	}
+	return *session.Edits[0].Components
+}
+
 func teamNames(n int) []string {
 	names := make([]string, n)
 	for i := range names {
@@ -66,11 +82,7 @@ func TestSetFlow_Swiss_SavesPredictionFromSelectMenus(t *testing.T) {
 
 	bot.newInteractionHandler(session, makeCommandInteraction("set"))
 
-	form := onlyResponse(t, session)
-	if form.Flags&discordgo.MessageFlagsEphemeral == 0 {
-		t.Error("expected the /set form to be ephemeral")
-	}
-	if got := strings.Join(selectMenuIDs(form.Components), ","); got != "set_select_win,set_select_advance,set_select_lose,set_submit" {
+	if got := strings.Join(selectMenuIDs(setForm(t, session)), ","); got != "set_select_win,set_select_advance,set_select_lose,set_submit" {
 		t.Fatalf("form components = %s", got)
 	}
 
@@ -96,7 +108,7 @@ func TestSetFlow_Swiss_SavesPredictionFromSelectMenus(t *testing.T) {
 	if strings.Join(pred.Win, ",") != "A,B" || strings.Join(pred.Advance, ",") != "C,D,E,F,G,H" || strings.Join(pred.Lose, ",") != "I,J" {
 		t.Errorf("saved buckets = win %v, advance %v, lose %v", pred.Win, pred.Advance, pred.Lose)
 	}
-	if len(session.Edits) != 1 || session.Edits[0].Embeds == nil || (*session.Edits[0].Embeds)[0].Title != "Pick'Ems Updated" {
+	if len(session.Edits) != 2 || session.Edits[1].Embeds == nil || (*session.Edits[1].Embeds)[0].Title != "Pick'Ems Updated" {
 		t.Fatalf("expected the deferred submit to be edited with the saved Pick'Ems, got %+v", session.Edits)
 	}
 
@@ -112,7 +124,7 @@ func TestSetFlow_SingleElim_SavesProgression(t *testing.T) {
 	session := NewMockDiscordSession()
 
 	bot.newInteractionHandler(session, makeCommandInteraction("set"))
-	if got := strings.Join(selectMenuIDs(onlyResponse(t, session).Components), ","); got != "set_select_third,set_select_runnerup,set_select_winner,set_submit" {
+	if got := strings.Join(selectMenuIDs(setForm(t, session)), ","); got != "set_select_third,set_select_runnerup,set_select_winner,set_submit" {
 		t.Fatalf("form components = %s", got)
 	}
 	bot.newInteractionHandler(session, makeComponentInteraction("set_select_third", "C", "D"))
@@ -163,7 +175,7 @@ func TestSetFlow_IncompletePicks_ReportsAppError(t *testing.T) {
 	bot.newInteractionHandler(session, makeComponentInteraction("set_select_win", "A", "B"))
 	bot.newInteractionHandler(session, makeComponentInteraction("set_submit"))
 
-	if len(session.EditedResponses) != 1 || !strings.Contains(session.EditedResponses[0], "incorrect number of teams") {
+	if len(session.EditedResponses) != 2 || !strings.Contains(session.EditedResponses[1], "incorrect number of teams") {
 		t.Errorf("expected the deferred response to explain the error, got %v", session.EditedResponses)
 	}
 	if _, saved := ms.Predictions["test_user"]; saved {
