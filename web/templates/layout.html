@@ -3,10 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
+<meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"timeout":15000}'>
 <title>PickemsBot Admin</title>
 <link rel="stylesheet" href="/static/admin.css">
-<script src="/static/htmx.min.js"></script>
+<script src="/static/htmx.min.js" defer></script>
+<script src="/static/combobox.js" defer></script>
+<script src="/static/admin.js" defer></script>
 </head>
 <body{{if .CSRF}} hx-headers='{"X-CSRF-Token": "{{.CSRF}}"}'{{end}}>
 <header>
@@ -22,5 +24,6 @@
 <main>
 {{template "content" .}}
 </main>
+<div id="flash" class="flash" role="status" aria-live="polite"></div>
 </body>
 </html>{{end}}

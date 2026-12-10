@@ -91,7 +91,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	state, err := newToken()
 	if err != nil {
 		s.logger().Error("failed to generate oauth state", "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "Something went wrong on our side. Try again in a moment.", "/admin/", "Back to servers")
 		return
 	}
 	s.setCookie(w, stateCookie, state, stateCookieMaxAge)
@@ -104,7 +104,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	s.clearCookie(w, stateCookie)
 	got := r.URL.Query().Get("state")
 	if err != nil || got == "" || subtle.ConstantTimeCompare([]byte(stateC.Value), []byte(got)) != 1 {
-		http.Error(w, "invalid login state, please try signing in again", http.StatusBadRequest)
+		s.errorPage(w, r, http.StatusBadRequest, "Your sign-in link was invalid or has expired.", "/admin/login", "Sign in again")
 		return
 	}
 	code := r.URL.Query().Get("code")
@@ -117,7 +117,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	token, err := s.admin.oauth.exchangeCode(ctx, code)
 	if err != nil {
 		s.logger().Warn("oauth code exchange failed", "error", err)
-		http.Error(w, "sign in failed", http.StatusBadGateway)
+		s.errorPage(w, r, http.StatusBadGateway, "Discord did not complete the sign-in. Try again.", "/admin/login", "Sign in again")
 		return
 	}
 	defer s.admin.oauth.revoke(ctx, token)
@@ -125,19 +125,19 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	user, err := s.admin.oauth.fetchUser(ctx, token)
 	if err != nil {
 		s.logger().Warn("oauth user lookup failed", "error", err)
-		http.Error(w, "sign in failed", http.StatusBadGateway)
+		s.errorPage(w, r, http.StatusBadGateway, "Discord did not complete the sign-in. Try again.", "/admin/login", "Sign in again")
 		return
 	}
 	userGuilds, err := s.admin.oauth.fetchGuilds(ctx, token)
 	if err != nil {
 		s.logger().Warn("oauth guild lookup failed", "error", err)
-		http.Error(w, "sign in failed", http.StatusBadGateway)
+		s.errorPage(w, r, http.StatusBadGateway, "Discord did not complete the sign-in. Try again.", "/admin/login", "Sign in again")
 		return
 	}
 	botGuilds, err := s.admin.directory.BotGuilds()
 	if err != nil {
 		s.logger().Error("failed to list bot guilds", "error", err)
-		http.Error(w, "sign in failed", http.StatusBadGateway)
+		s.errorPage(w, r, http.StatusBadGateway, "Discord did not complete the sign-in. Try again.", "/admin/login", "Sign in again")
 		return
 	}
 
@@ -155,13 +155,13 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	cookieToken, err := newToken()
 	if err != nil {
 		s.logger().Error("failed to generate session token", "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "Something went wrong on our side. Try again in a moment.", "/admin/", "Back to servers")
 		return
 	}
 	csrf, err := newToken()
 	if err != nil {
 		s.logger().Error("failed to generate csrf token", "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "Something went wrong on our side. Try again in a moment.", "/admin/", "Back to servers")
 		return
 	}
 
@@ -174,7 +174,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.api.Store.CreateAdminSession(ctx, hashToken(cookieToken), sess); err != nil {
 		s.logger().Error("failed to create admin session", "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "Something went wrong on our side. Try again in a moment.", "/admin/", "Back to servers")
 		return
 	}
 	if err := s.api.Store.DeleteExpiredAdminSessions(ctx); err != nil {
@@ -190,7 +190,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	sess, hash, ok := s.currentSession(r)
 	if ok {
 		if !s.validCSRF(r, sess) {
-			http.Error(w, "forbidden", http.StatusForbidden)
+			s.errorPage(w, r, http.StatusForbidden, "Your session is out of date. Go back and reload the page.", "/admin/", "Back to servers")
 			return
 		}
 		if err := s.api.Store.DeleteAdminSession(r.Context(), hash); err != nil {

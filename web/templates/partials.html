@@ -1,17 +1,42 @@
+{{define "configs_response"}}{{template "configs" .}}
+<div id="flash" hx-swap-oob="true" class="flash{{if .Error}} error{{else if .Notice}} ok{{end}}" role="{{if .Error}}alert{{else}}status{{end}}">{{if .Error}}{{.Error}}{{else}}{{.Notice}}{{end}}</div>
+{{end}}
+
 {{define "configs"}}
-{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
-{{if .Notice}}<p class="notice" role="status">{{.Notice}}</p>{{end}}
 {{if .Rows}}
 <table>
 <thead><tr><th>Channel</th><th>Tournament</th><th>Round</th><th></th></tr></thead>
 <tbody>
-{{range .Rows}}<tr>
+{{range .Rows}}{{$row := .}}{{if eq .ChannelID $.EditChannel}}<tr class="editing">
+<td colspan="4">
+<form hx-post="/admin/guilds/{{$.Guild.ID}}/channels" hx-target="#configs" hx-swap="innerHTML" hx-disabled-elt="find button[type=submit]">
+<input type="hidden" name="channel_id" value="{{.ChannelID}}">
+<p><strong>{{.ChannelName}}</strong></p>
+<label>Tournament
+<select name="tournament" data-combobox required hx-get="/admin/guilds/{{$.Guild.ID}}/rounds" hx-target="#edit-round" hx-trigger="change">
+{{range $.Tournaments}}<option value="{{.}}"{{if eq . $row.Tournament}} selected{{end}}>{{.}}</option>
+{{end}}</select>
+</label>
+<label>Round
+<select name="round" id="edit-round" data-combobox required>
+{{range $.EditRounds}}<option value="{{.}}"{{if eq . $row.Round}} selected{{end}}>{{.}}</option>
+{{end}}</select>
+</label>
+<button type="submit">Save</button>
+<button type="button" class="secondary" hx-get="/admin/guilds/{{$.Guild.ID}}/channels" hx-target="#configs" hx-swap="innerHTML">Cancel</button>
+</form>
+</td>
+</tr>
+{{else}}<tr>
 <td>{{.ChannelName}}</td>
 <td>{{if .Tournament}}{{.Tournament}}{{else}}<span class="muted">none</span>{{end}}</td>
 <td>{{if .Round}}{{.Round}}{{else}}<span class="muted">none</span>{{end}}</td>
-<td><button type="button" class="danger" hx-post="/admin/guilds/{{$.Guild.ID}}/channels/{{.ChannelID}}/remove" hx-target="#configs" hx-swap="innerHTML" hx-confirm="Remove this channel's configuration?">Remove</button></td>
+<td class="actions">
+<button type="button" class="secondary" hx-get="/admin/guilds/{{$.Guild.ID}}/channels/{{.ChannelID}}/edit" hx-target="#configs" hx-swap="innerHTML">Edit</button>
+<button type="button" class="danger" hx-post="/admin/guilds/{{$.Guild.ID}}/channels/{{.ChannelID}}/remove" hx-target="#configs" hx-swap="innerHTML" hx-confirm="Remove this channel's configuration?">Remove</button>
+</td>
 </tr>
-{{end}}</tbody>
+{{end}}{{end}}</tbody>
 </table>
 {{else}}
 <p class="muted">No channels configured yet.</p>

@@ -20,6 +20,7 @@ import (
 	"pickems-bot/app"
 	"pickems-bot/store"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -71,8 +72,13 @@ type adminView struct {
 	Rows        []configRow
 	Channels    []app.ChannelInfo
 	Tournaments []string
+	EditChannel string   // channel id whose row is shown as an edit form
+	EditRounds  []string // rounds offered while editing that row
 	Error       string
 	Notice      string
+	ErrorStatus int    // set on error pages
+	BackHref    string // error page link target
+	BackLabel   string
 }
 
 func newAdminState(cfg *AdminConfig) (*adminState, error) {
@@ -95,7 +101,7 @@ func newAdminState(cfg *AdminConfig) (*adminState, error) {
 		secureCookies: redirect.Scheme == "https",
 		pages:         make(map[string]*template.Template),
 	}
-	for _, name := range []string{"login", "index", "guild"} {
+	for _, name := range []string{"login", "index", "guild", "error"} {
 		t, err := template.ParseFS(templateFS, "templates/layout.html", "templates/partials.html", "templates/"+name+".html")
 		if err != nil {
 			return nil, fmt.Errorf("admin: parse %s template: %w", name, err)
@@ -119,6 +125,7 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux, cfg *AdminConfig) error
 	}
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
 
+	mux.HandleFunc("/admin/", s.secure(s.handleNotFound))
 	mux.HandleFunc("GET /admin/{$}", s.secure(s.handleAdminIndex))
 	mux.HandleFunc("GET /admin/login", s.secure(s.handleLogin))
 	mux.HandleFunc("GET /admin/callback", s.secure(s.handleCallback))
@@ -126,6 +133,8 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux, cfg *AdminConfig) error
 
 	mux.HandleFunc("GET /admin/guilds/{guildID}", s.secure(s.guildRoute(s.handleGuildPage)))
 	mux.HandleFunc("GET /admin/guilds/{guildID}/rounds", s.secure(s.guildRoute(s.handleRounds)))
+	mux.HandleFunc("GET /admin/guilds/{guildID}/channels", s.secure(s.guildRoute(s.handleConfigs)))
+	mux.HandleFunc("GET /admin/guilds/{guildID}/channels/{channelID}/edit", s.secure(s.guildRoute(s.handleEditChannel)))
 	mux.HandleFunc("POST /admin/guilds/{guildID}/channels", s.secure(s.guildRoute(s.handleSaveChannel)))
 	mux.HandleFunc("POST /admin/guilds/{guildID}/channels/{channelID}/remove", s.secure(s.guildRoute(s.handleRemoveChannel)))
 	return nil
@@ -141,6 +150,29 @@ func (s *Server) secure(h http.HandlerFunc) http.HandlerFunc {
 		hdr.Set("Cache-Control", "no-store")
 		h(w, r)
 	}
+}
+
+// errorPage shows a styled error page for browser navigations. htmx requests get
+// a plain response; the page script turns it into a message.
+func (s *Server) errorPage(w http.ResponseWriter, r *http.Request, status int, msg, href, label string) {
+	if r.Header.Get("HX-Request") == "true" {
+		http.Error(w, msg, status)
+		return
+	}
+	var buf bytes.Buffer
+	view := adminView{Error: msg, ErrorStatus: status, BackHref: href, BackLabel: label}
+	if err := s.admin.pages["error"].ExecuteTemplate(&buf, "layout", view); err != nil {
+		s.logger().Error("failed to render error page", "error", err)
+		http.Error(w, msg, status)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(buf.Bytes())
+}
+
+func (s *Server) handleNotFound(w http.ResponseWriter, r *http.Request) {
+	s.errorPage(w, r, http.StatusNotFound, "That page does not exist.", "/admin/", "Back to servers")
 }
 
 // render executes the named template into a buffer first so a template error yields a clean 500.
@@ -177,7 +209,7 @@ func (s *Server) guildRoute(h guildHandler) http.HandlerFunc {
 			return
 		}
 		if r.Method != http.MethodGet && !s.validCSRF(r, sess) {
-			http.Error(w, "forbidden", http.StatusForbidden)
+			s.errorPage(w, r, http.StatusForbidden, "Your session is out of date. Go back and reload the page.", "/admin/", "Back to servers")
 			return
 		}
 
@@ -190,7 +222,7 @@ func (s *Server) guildRoute(h guildHandler) http.HandlerFunc {
 			}
 		}
 		if guild.ID == "" {
-			http.NotFound(w, r)
+			s.errorPage(w, r, http.StatusNotFound, "That server was not found, or you are not an administrator of it.", "/admin/", "Back to servers")
 			return
 		}
 
@@ -199,7 +231,7 @@ func (s *Server) guildRoute(h guildHandler) http.HandlerFunc {
 			s.logger().Warn("admin check against discord failed", "guild_id", guildID, "error", err)
 		}
 		if err != nil || !isAdmin {
-			http.NotFound(w, r)
+			s.errorPage(w, r, http.StatusNotFound, "That server was not found, or you are not an administrator of it.", "/admin/", "Back to servers")
 			return
 		}
 		h(w, r, sess, guild)
@@ -217,17 +249,17 @@ func (s *Server) unauthenticated(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGuildPage(w http.ResponseWriter, r *http.Request, sess store.AdminSession, guild store.AdminGuild) {
-	view, err := s.guildView(r.Context(), sess, guild)
+	view, err := s.guildView(r.Context(), sess, guild, "")
 	if err != nil {
 		s.logger().Error("failed to load guild page", "guild_id", guild.ID, "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "Something went wrong on our side. Try again in a moment.", "/admin/", "Back to servers")
 		return
 	}
 	s.render(w, "guild", "layout", view)
 }
 
 // guildView loads everything the guild page and its configs partial display.
-func (s *Server) guildView(ctx context.Context, sess store.AdminSession, guild store.AdminGuild) (adminView, error) {
+func (s *Server) guildView(ctx context.Context, sess store.AdminSession, guild store.AdminGuild, editChannel string) (adminView, error) {
 	channels, err := s.admin.directory.GuildChannels(guild.ID)
 	if err != nil {
 		return adminView{}, err
@@ -263,25 +295,51 @@ func (s *Server) guildView(ctx context.Context, sess store.AdminSession, guild s
 		rows = append(rows, row)
 	}
 
-	return adminView{
+	view := adminView{
 		CSRF:        sess.CSRFToken,
 		Username:    sess.Username,
 		Guild:       guild,
 		Rows:        rows,
 		Channels:    channels,
 		Tournaments: tournaments,
-	}, nil
+	}
+	for _, row := range rows {
+		if row.ChannelID != editChannel {
+			continue
+		}
+		view.EditChannel = editChannel
+		if row.Tournament != "" {
+			if view.EditRounds, err = s.api.ListRoundsForTournament(ctx, row.Tournament); err != nil {
+				return adminView{}, err
+			}
+		}
+	}
+	return view, nil
 }
 
 // renderConfigs re-renders the channels partial with an optional message.
 func (s *Server) renderConfigs(w http.ResponseWriter, r *http.Request, sess store.AdminSession, guild store.AdminGuild, notice, errMsg string) {
-	view, err := s.guildView(r.Context(), sess, guild)
+	view, err := s.guildView(r.Context(), sess, guild, "")
 	if err != nil {
 		s.logger().Error("failed to load guild configs", "guild_id", guild.ID, "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "Something went wrong on our side. Try again in a moment.", "/admin/", "Back to servers")
 		return
 	}
 	view.Notice, view.Error = notice, errMsg
+	s.render(w, "guild", "configs_response", view)
+}
+
+func (s *Server) handleConfigs(w http.ResponseWriter, r *http.Request, sess store.AdminSession, guild store.AdminGuild) {
+	s.renderConfigs(w, r, sess, guild, "", "")
+}
+
+func (s *Server) handleEditChannel(w http.ResponseWriter, r *http.Request, sess store.AdminSession, guild store.AdminGuild) {
+	view, err := s.guildView(r.Context(), sess, guild, r.PathValue("channelID"))
+	if err != nil {
+		s.logger().Error("failed to load guild configs", "guild_id", guild.ID, "error", err)
+		s.errorPage(w, r, http.StatusInternalServerError, "Something went wrong on our side. Try again in a moment.", "/admin/", "Back to servers")
+		return
+	}
 	s.render(w, "guild", "configs", view)
 }
 
@@ -289,7 +347,7 @@ func (s *Server) handleRounds(w http.ResponseWriter, r *http.Request, _ store.Ad
 	rounds, err := s.api.ListRoundsForTournament(r.Context(), r.URL.Query().Get("tournament"))
 	if err != nil {
 		s.logger().Error("failed to list rounds", "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "Something went wrong on our side. Try again in a moment.", "/admin/", "Back to servers")
 		return
 	}
 	s.render(w, "guild", "rounds", rounds)
@@ -297,7 +355,7 @@ func (s *Server) handleRounds(w http.ResponseWriter, r *http.Request, _ store.Ad
 
 func (s *Server) handleSaveChannel(w http.ResponseWriter, r *http.Request, sess store.AdminSession, guild store.AdminGuild) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+		s.errorPage(w, r, http.StatusBadRequest, "That request could not be understood.", "/admin/", "Back to servers")
 		return
 	}
 	channelID, tournament, round := r.PostForm.Get("channel_id"), r.PostForm.Get("tournament"), r.PostForm.Get("round")
@@ -309,7 +367,7 @@ func (s *Server) handleSaveChannel(w http.ResponseWriter, r *http.Request, sess 
 	channels, err := s.admin.directory.GuildChannels(guild.ID)
 	if err != nil {
 		s.logger().Error("failed to list guild channels", "guild_id", guild.ID, "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "Something went wrong on our side. Try again in a moment.", "/admin/", "Back to servers")
 		return
 	}
 	if !channelInList(channels, channelID) {
@@ -324,10 +382,15 @@ func (s *Server) handleSaveChannel(w http.ResponseWriter, r *http.Request, sess 
 			return
 		}
 		s.logger().Warn("failed to save channel config", "guild_id", guild.ID, "channel_id", channelID, "error", err)
-		s.renderConfigs(w, r, sess, guild, "", "Could not save: that tournament and round was not found.")
+		if errors.Is(err, pgx.ErrNoRows) {
+			s.renderConfigs(w, r, sess, guild, "", "That tournament and round was not found. It may have finished or been removed.")
+			return
+		}
+		s.renderConfigs(w, r, sess, guild, "", "Could not save. Try again, and check the bot logs if it keeps failing.")
 		return
 	}
 	s.logger().Info("admin page saved channel config", "guild_id", guild.ID, "channel_id", channelID, "user_id", sess.UserID)
+	w.Header().Set("X-Saved", "1")
 	s.renderConfigs(w, r, sess, guild, "Saved.", "")
 }
 

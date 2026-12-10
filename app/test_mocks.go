@@ -237,7 +237,7 @@ func (m *MockStore) GetTournamentByNameAndRound(_ context.Context, name, round s
 			return t, nil
 		}
 	}
-	return store.Tournament{}, fmt.Errorf("tournament not found: %s / %s", name, round)
+	return store.Tournament{}, fmt.Errorf("tournament not found: %s / %s: %w", name, round, pgx.ErrNoRows)
 }
 
 // GetTournament implements store.Interface, resolving by internal id against the

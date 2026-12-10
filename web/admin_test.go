@@ -655,3 +655,208 @@ func TestWebhookRoute_OnlyWhenPageSet(t *testing.T) {
 		t.Error("expected the webhook route to be registered when a page is set")
 	}
 }
+
+func TestEditChannel_RendersFormWithCurrentValues(t *testing.T) {
+	e := newAdminEnv(t)
+	tName, round := "New Event", "Finals"
+	e.store.GuildConfigs[0].TournamentName, e.store.GuildConfigs[0].Round = &tName, &round
+	c, _ := e.login()
+
+	rec := e.do(authed(http.MethodGet, "/admin/guilds/g1/channels/chan-1/edit", "", c, ""))
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	for _, want := range []string{
+		`name="channel_id" value="chan-1"`,
+		`<option value="New Event" selected>`,
+		`<option value="Finals" selected>`,
+		`<option value="Playoffs">`,
+		"Cancel",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("expected body to contain %q\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "<html") {
+		t.Error("expected a partial")
+	}
+}
+
+func TestEditChannel_UnconfiguredChannelShowsNoForm(t *testing.T) {
+	e := newAdminEnv(t)
+	c, _ := e.login()
+
+	rec := e.do(authed(http.MethodGet, "/admin/guilds/g1/channels/not-configured/edit", "", c, ""))
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `class="editing"`) {
+		t.Errorf("expected the plain table, got %d", rec.Code)
+	}
+}
+
+func TestEditChannel_RequiresAdminOfThatGuild(t *testing.T) {
+	e := newAdminEnv(t)
+	c, _ := e.login()
+
+	if rec := e.do(authed(http.MethodGet, "/admin/guilds/g2/channels/chan-1/edit", "", c, "")); rec.Code != http.StatusNotFound {
+		t.Errorf("expected 404, got %d", rec.Code)
+	}
+}
+
+func TestConfigsPartial_CancelReturnsPlainTableWithEditButtons(t *testing.T) {
+	e := newAdminEnv(t)
+	c, _ := e.login()
+
+	rec := e.do(authed(http.MethodGet, "/admin/guilds/g1/channels", "", c, ""))
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || strings.Contains(body, `class="editing"`) {
+		t.Fatalf("unexpected partial: %d", rec.Code)
+	}
+	if !strings.Contains(body, "/admin/guilds/g1/channels/chan-1/edit") {
+		t.Error("expected each row to link to its edit form")
+	}
+}
+
+func TestEditThenSave_ChangesRoundOnly(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+
+	rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels", "channel_id=chan-1&tournament=New+Event&round=Finals", c, csrf))
+	if !strings.Contains(rec.Body.String(), "Saved.") {
+		t.Fatalf("expected saved, got %s", rec.Body.String())
+	}
+	got := e.store.UpsertedGuildConfig
+	if got == nil || *got.ResultsChannelID != "chan-1" || *got.TournamentID != 3 || *got.Round != "Finals" {
+		t.Errorf("unexpected upsert: %+v", got)
+	}
+}
+
+func TestGuildPage_SearchableSelectsAndScript(t *testing.T) {
+	e := newAdminEnv(t)
+	c, _ := e.login()
+
+	body := e.do(authed(http.MethodGet, "/admin/guilds/g1", "", c, "")).Body.String()
+	if strings.Count(body, "data-combobox") != 3 {
+		t.Errorf("expected the channel, tournament and round selects to be searchable, got %d", strings.Count(body, "data-combobox"))
+	}
+	if !strings.Contains(body, "/static/combobox.js") {
+		t.Error("expected the page to load the filter script")
+	}
+	if rec := e.do(httptest.NewRequest(http.MethodGet, "/static/combobox.js", nil)); rec.Code != http.StatusOK {
+		t.Errorf("expected the script to be served, got %d", rec.Code)
+	}
+}
+
+func TestSaveChannel_SuccessSignalsFlashAndReset(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+
+	rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels", "channel_id=chan-2&tournament=New+Event&round=Playoffs", c, csrf))
+	body := rec.Body.String()
+	if rec.Header().Get("X-Saved") != "1" {
+		t.Error("expected X-Saved so the page can reset the add form")
+	}
+	if !strings.Contains(body, `id="flash" hx-swap-oob="true" class="flash ok"`) || !strings.Contains(body, "Saved.") {
+		t.Errorf("expected an out-of-band success flash, got %s", body)
+	}
+}
+
+func TestSaveChannel_FailureFlashesErrorWithoutReset(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+
+	rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels", "channel_id=chan-2&tournament=Nope&round=Playoffs", c, csrf))
+	body := rec.Body.String()
+	if rec.Header().Get("X-Saved") != "" {
+		t.Error("the form must not reset on failure")
+	}
+	if !strings.Contains(body, `class="flash error"`) || !strings.Contains(body, `role="alert"`) {
+		t.Errorf("expected an error flash, got %s", body)
+	}
+}
+
+func TestRemoveChannel_Flashes(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+
+	body := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels/chan-1/remove", "", c, csrf)).Body.String()
+	if !strings.Contains(body, `class="flash ok"`) || !strings.Contains(body, "Removed.") {
+		t.Errorf("expected a removed flash, got %s", body)
+	}
+}
+
+func TestGuildPage_HasSingleFlashRegionAndAddFormID(t *testing.T) {
+	e := newAdminEnv(t)
+	c, _ := e.login()
+
+	body := e.do(authed(http.MethodGet, "/admin/guilds/g1", "", c, "")).Body.String()
+	if strings.Count(body, `id="flash"`) != 1 {
+		t.Errorf("expected exactly one flash region, got %d", strings.Count(body, `id="flash"`))
+	}
+	if !strings.Contains(body, `id="add-form"`) || !strings.Contains(body, "/static/admin.js") {
+		t.Error("expected the add form id and the reset script")
+	}
+}
+
+func TestErrorPages_AreStyledHTMLWithWayBack(t *testing.T) {
+	e := newAdminEnv(t)
+	c, _ := e.login()
+
+	cases := []struct {
+		name   string
+		req    *http.Request
+		status int
+		link   string
+	}{
+		{"unknown path", httptest.NewRequest(http.MethodGet, "/admin/nope", nil), http.StatusNotFound, `href="/admin/"`},
+		{"guild not administered", authed(http.MethodGet, "/admin/guilds/g2", "", c, ""), http.StatusNotFound, `href="/admin/"`},
+		{"missing csrf", authed(http.MethodPost, "/admin/guilds/g1/channels", "channel_id=c", c, ""), http.StatusForbidden, `href="/admin/"`},
+		{"bad oauth state", httptest.NewRequest(http.MethodGet, "/admin/callback?code=x&state=y", nil), http.StatusBadRequest, `href="/admin/login"`},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := e.do(tt.req)
+			body := rec.Body.String()
+			if rec.Code != tt.status {
+				t.Fatalf("expected %d, got %d", tt.status, rec.Code)
+			}
+			if !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/html") || !strings.Contains(body, "<html") {
+				t.Errorf("expected a full html page, got %q", body)
+			}
+			if !strings.Contains(body, tt.link) || !strings.Contains(body, `role="alert"`) {
+				t.Errorf("expected a message and a link back, got %s", body)
+			}
+		})
+	}
+}
+
+func TestErrorPages_HTMXRequestsGetPlainResponse(t *testing.T) {
+	e := newAdminEnv(t)
+	c, _ := e.login()
+
+	req := authed(http.MethodGet, "/admin/guilds/g2/rounds", "", c, "")
+	req.Header.Set("HX-Request", "true")
+	rec := e.do(req)
+
+	if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "<html") {
+		t.Errorf("expected a plain 404 for htmx, got %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSaveChannel_UnexpectedErrorGetsGenericMessage(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+	e.store.UpsertGuildConfigError = errors.New("connection refused")
+
+	body := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels", "channel_id=chan-2&tournament=New+Event&round=Playoffs", c, csrf)).Body.String()
+	if !strings.Contains(body, "Could not save. Try again") || strings.Contains(body, "was not found") {
+		t.Errorf("a database failure must not be reported as a missing tournament, got %s", body)
+	}
+}
+
+func TestGuildPage_HTMXConfigSetsTimeout(t *testing.T) {
+	e := newAdminEnv(t)
+	body := e.do(httptest.NewRequest(http.MethodGet, "/admin/", nil)).Body.String()
+	if !strings.Contains(body, `"timeout":15000`) {
+		t.Error("expected htmx to give up on stuck requests")
+	}
+}

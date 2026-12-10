@@ -6,29 +6,29 @@
 
 <section>
 <h2>Channels</h2>
-<p>Each channel or thread tracks one tournament and round. Use a separate channel or thread for each tournament.</p>
+<p>Each channel or thread tracks one tournament and round. Use a separate channel or thread for each tournament. Use Edit to change a channel's tournament or round.</p>
 <div id="configs">
 {{template "configs" .}}
 </div>
 </section>
 
 <section>
-<h2>Add or update a channel</h2>
-<form hx-post="/admin/guilds/{{.Guild.ID}}/channels" hx-target="#configs" hx-swap="innerHTML">
+<h2>Add a channel</h2>
+<form id="add-form" hx-post="/admin/guilds/{{.Guild.ID}}/channels" hx-target="#configs" hx-swap="innerHTML" hx-disabled-elt="find button[type=submit]">
 <label>Channel or thread
-<select name="channel_id" required>
+<select name="channel_id" data-combobox required>
 <option value="" disabled selected>Choose a channel</option>
 {{range .Channels}}<option value="{{.ID}}">{{if .IsThread}}(thread) {{else}}#{{end}}{{.Name}}</option>
 {{end}}</select>
 </label>
 <label>Tournament
-<select name="tournament" required hx-get="/admin/guilds/{{.Guild.ID}}/rounds" hx-target="#round" hx-trigger="change">
+<select name="tournament" data-combobox required hx-get="/admin/guilds/{{.Guild.ID}}/rounds" hx-target="#round" hx-trigger="change">
 <option value="" disabled selected>Choose a tournament</option>
 {{range .Tournaments}}<option value="{{.}}">{{.}}</option>
 {{end}}</select>
 </label>
 <label>Round
-<select name="round" id="round" required>
+<select name="round" id="round" data-combobox data-initial="&lt;option value=&quot;&quot; disabled selected&gt;Choose a tournament first&lt;/option&gt;" required>
 <option value="" disabled selected>Choose a tournament first</option>
 </select>
 </label>

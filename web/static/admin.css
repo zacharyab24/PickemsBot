@@ -77,6 +77,54 @@ button, .button {
   text-decoration: none;
   cursor: pointer;
 }
+button.secondary { background: transparent; color: var(--fg); border: 1px solid var(--border); }
+td.actions { white-space: nowrap; text-align: right; }
+tr.editing td { background: var(--bg); }
+select[data-enhanced] { display: none; }
+.combo { position: relative; margin-top: 4px; }
+.combo::after {
+  content: "";
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  margin-top: -5px;
+  border-right: 2px solid var(--muted);
+  border-bottom: 2px solid var(--muted);
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+.combo-input {
+  display: block;
+  width: 100%;
+  padding: 8px 32px 8px 8px;
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.combo-input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.combo-list {
+  position: absolute;
+  z-index: 10;
+  left: 0;
+  right: 0;
+  max-height: 260px;
+  margin: 4px 0 0;
+  padding: 4px;
+  overflow-y: auto;
+  list-style: none;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+}
+.combo-list li { padding: 6px 8px; border-radius: 4px; cursor: pointer; font-weight: 400; }
+.combo-list li.active { background: var(--accent); color: #fff; }
+.combo-list li[aria-selected="true"] { font-weight: 600; }
+.combo-list li.empty { color: var(--muted); cursor: default; }
 button.danger { background: transparent; color: var(--danger); border: 1px solid var(--danger); }
 table { width: 100%; border-collapse: collapse; }
 th, td { padding: 8px; text-align: left; border-bottom: 1px solid var(--border); }
@@ -84,3 +132,23 @@ ul.guilds { padding-left: 20px; }
 @media (max-width: 600px) {
   th:nth-child(3), td:nth-child(3) { display: none; }
 }
+
+.flash { display: none; }
+.flash.ok, .flash.error {
+  display: block;
+  position: fixed;
+  z-index: 20;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+  padding: 10px 18px;
+  font-weight: 600;
+  color: #fff;
+  border-radius: 8px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+.flash.ok { background: #1a7f37; animation: flash-out 0.4s ease 3.2s forwards; }
+.flash.error { background: #b62324; }
+@keyframes flash-out { to { opacity: 0; visibility: hidden; } }
+form.htmx-request button[type="submit"], button:disabled { opacity: 0.6; cursor: progress; }
