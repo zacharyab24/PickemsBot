@@ -5,8 +5,14 @@
 <ul class="guilds">
 {{range .Guilds}}<li><a href="/admin/guilds/{{.ID}}">{{.Name}}</a></li>
 {{end}}</ul>
+<p class="muted">Missing a server? <a href="/admin/login">Sign in again</a> to refresh this list.</p>
 {{else}}
-<p>You are not an administrator of any server PickemsBot is in.</p>
+<p>No servers to configure yet. A server appears here when:</p>
+<ul>
+<li>PickemsBot has been added to it, and</li>
+<li>your Discord account has the Administrator permission in it.</li>
+</ul>
+<p>If either of those just changed, <a href="/admin/login">sign in again</a> to refresh this list.</p>
 {{end}}
 </section>
 {{end}}

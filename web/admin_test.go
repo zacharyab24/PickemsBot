@@ -860,3 +860,66 @@ func TestGuildPage_HTMXConfigSetsTimeout(t *testing.T) {
 		t.Error("expected htmx to give up on stuck requests")
 	}
 }
+
+func TestUnauthenticated_StaleCookieRedirectsWithExpiredNotice(t *testing.T) {
+	e := newAdminEnv(t)
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/guilds/g1", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: "stale"})
+	rec := e.do(req)
+	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/admin/?expired=1" {
+		t.Fatalf("got %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	htmx := httptest.NewRequest(http.MethodPost, "/admin/guilds/g1/channels", nil)
+	htmx.AddCookie(&http.Cookie{Name: sessionCookie, Value: "stale"})
+	htmx.Header.Set("HX-Request", "true")
+	if got := e.do(htmx).Header().Get("HX-Redirect"); got != "/admin/?expired=1" {
+		t.Errorf("expected htmx redirect with the expired flag, got %q", got)
+	}
+}
+
+func TestUnauthenticated_NoCookieIsNotReportedAsExpired(t *testing.T) {
+	e := newAdminEnv(t)
+
+	rec := e.do(httptest.NewRequest(http.MethodGet, "/admin/guilds/g1", nil))
+	if rec.Header().Get("Location") != "/admin/" {
+		t.Errorf("expected a plain redirect, got %q", rec.Header().Get("Location"))
+	}
+}
+
+func TestLoginPage_ExpiredNotice(t *testing.T) {
+	e := newAdminEnv(t)
+
+	with := e.do(httptest.NewRequest(http.MethodGet, "/admin/?expired=1", nil)).Body.String()
+	if !strings.Contains(with, "Your session expired") {
+		t.Error("expected the expired notice")
+	}
+	without := e.do(httptest.NewRequest(http.MethodGet, "/admin/", nil)).Body.String()
+	if strings.Contains(without, "Your session expired") {
+		t.Error("the notice must only show when asked for")
+	}
+}
+
+func TestIndex_NoServersExplainsRequirements(t *testing.T) {
+	e := newAdminEnv(t)
+	e.dir.botGuilds = nil
+	c, _ := e.login()
+
+	body := e.do(authed(http.MethodGet, "/admin/", "", c, "")).Body.String()
+	for _, want := range []string{"PickemsBot has been added to it", "Administrator permission", `href="/admin/login"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("expected body to contain %q", want)
+		}
+	}
+}
+
+func TestIndex_WithServersOffersRefresh(t *testing.T) {
+	e := newAdminEnv(t)
+	c, _ := e.login()
+
+	body := e.do(authed(http.MethodGet, "/admin/", "", c, "")).Body.String()
+	if !strings.Contains(body, "Missing a server?") || !strings.Contains(body, `href="/admin/login"`) {
+		t.Error("expected a way to refresh the server list")
+	}
+}

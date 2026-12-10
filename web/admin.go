@@ -190,7 +190,11 @@ func (s *Server) render(w http.ResponseWriter, page, name string, data any) {
 func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 	sess, _, ok := s.currentSession(r)
 	if !ok {
-		s.render(w, "login", "layout", adminView{})
+		view := adminView{}
+		if r.URL.Query().Get("expired") == "1" {
+			view.Notice = "Your session expired. Sign in again to continue."
+		}
+		s.render(w, "login", "layout", view)
 		return
 	}
 	s.render(w, "index", "layout", adminView{CSRF: sess.CSRFToken, Username: sess.Username, Guilds: sess.Guilds})
@@ -239,13 +243,18 @@ func (s *Server) guildRoute(h guildHandler) http.HandlerFunc {
 }
 
 // unauthenticated sends a browser to the login page, or tells htmx to do so.
+// A request that carried a session cookie gets an "expired" notice there.
 func (s *Server) unauthenticated(w http.ResponseWriter, r *http.Request) {
+	target := "/admin/"
+	if _, err := r.Cookie(sessionCookie); err == nil {
+		target += "?expired=1"
+	}
 	if r.Header.Get("HX-Request") == "true" {
-		w.Header().Set("HX-Redirect", "/admin/")
+		w.Header().Set("HX-Redirect", target)
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	http.Redirect(w, r, "/admin/", http.StatusSeeOther)
+	http.Redirect(w, r, target, http.StatusSeeOther)
 }
 
 func (s *Server) handleGuildPage(w http.ResponseWriter, r *http.Request, sess store.AdminSession, guild store.AdminGuild) {
