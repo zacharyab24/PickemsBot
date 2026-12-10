@@ -26,6 +26,7 @@ func (b *Bot) Run() error {
 	// open session
 	discord.Open()
 	b.session = discord
+	b.setREST(discord)
 	defer discord.Close() // close session, after function termination
 
 	// register handlers for slash commands and component interactions

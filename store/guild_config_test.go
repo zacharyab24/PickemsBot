@@ -251,3 +251,68 @@ func TestListTrackedTournamentIDs_EmptyWhenNoConfigs(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, ids)
 }
+
+func TestListGuildConfigs_ReturnsOnlyThatGuildOrdered(t *testing.T) {
+	cleanDB(t)
+	ctx := context.Background()
+	s := newTestStore(t)
+
+	seedGuild(t, "guild-1")
+	seedGuild(t, "guild-2")
+	tid := seedTournamentWithRound(t, "ext-1", "Event", "Stage 1")
+
+	for _, c := range []struct{ guild, channel string }{
+		{"guild-1", "chan-b"}, {"guild-1", "chan-a"}, {"guild-2", "chan-c"},
+	} {
+		channel := c.channel
+		cfg := GuildConfig{GuildID: c.guild, ResultsChannelID: &channel}
+		if c.channel == "chan-a" {
+			cfg.TournamentID = &tid
+		}
+		require.NoError(t, s.UpsertGuildConfig(ctx, cfg))
+	}
+
+	got, err := s.ListGuildConfigs(ctx, "guild-1")
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	assert.Equal(t, "chan-a", *got[0].ResultsChannelID)
+	require.NotNil(t, got[0].TournamentName)
+	assert.Equal(t, "Event", *got[0].TournamentName)
+	assert.Equal(t, "chan-b", *got[1].ResultsChannelID)
+	assert.Nil(t, got[1].TournamentName)
+}
+
+func TestListGuildConfigs_NoRows(t *testing.T) {
+	cleanDB(t)
+	s := newTestStore(t)
+
+	got, err := s.ListGuildConfigs(context.Background(), "missing")
+	require.NoError(t, err)
+	assert.Empty(t, got)
+}
+
+func TestDeleteGuildConfig_RemovesOnlyThatChannel(t *testing.T) {
+	cleanDB(t)
+	ctx := context.Background()
+	s := newTestStore(t)
+
+	seedGuild(t, "guild-1")
+	for _, ch := range []string{"chan-1", "chan-2"} {
+		channel := ch
+		require.NoError(t, s.UpsertGuildConfig(ctx, GuildConfig{GuildID: "guild-1", ResultsChannelID: &channel}))
+	}
+
+	require.NoError(t, s.DeleteGuildConfig(ctx, "guild-1", "chan-1"))
+
+	got, err := s.ListGuildConfigs(ctx, "guild-1")
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "chan-2", *got[0].ResultsChannelID)
+}
+
+func TestDeleteGuildConfig_MissingRowIsNoop(t *testing.T) {
+	cleanDB(t)
+	s := newTestStore(t)
+
+	assert.NoError(t, s.DeleteGuildConfig(context.Background(), "guild-1", "chan-1"))
+}

@@ -1,0 +1,48 @@
+{{define "content"}}
+<section>
+<p><a href="/admin/">All servers</a></p>
+<h1>{{.Guild.Name}}</h1>
+</section>
+
+<section>
+<h2>Channels</h2>
+<p>Each channel or thread tracks one tournament and round. Use a separate channel or thread for each tournament.</p>
+<div id="configs">
+{{template "configs" .}}
+</div>
+</section>
+
+<section>
+<h2>Add or update a channel</h2>
+<form hx-post="/admin/guilds/{{.Guild.ID}}/channels" hx-target="#configs" hx-swap="innerHTML">
+<label>Channel or thread
+<select name="channel_id" required>
+<option value="" disabled selected>Choose a channel</option>
+{{range .Channels}}<option value="{{.ID}}">{{if .IsThread}}(thread) {{else}}#{{end}}{{.Name}}</option>
+{{end}}</select>
+</label>
+<label>Tournament
+<select name="tournament" required hx-get="/admin/guilds/{{.Guild.ID}}/rounds" hx-target="#round" hx-trigger="change">
+<option value="" disabled selected>Choose a tournament</option>
+{{range .Tournaments}}<option value="{{.}}">{{.}}</option>
+{{end}}</select>
+</label>
+<label>Round
+<select name="round" id="round" required>
+<option value="" disabled selected>Choose a tournament first</option>
+</select>
+</label>
+<button type="submit">Save</button>
+</form>
+</section>
+
+<section>
+<h2>Notification channel</h2>
+<p class="muted">Not yet available. Match notifications are tracked in issue #71.</p>
+<label>Notification channel
+<select name="notification_channel_id" disabled>
+<option>Coming soon</option>
+</select>
+</label>
+</section>
+{{end}}

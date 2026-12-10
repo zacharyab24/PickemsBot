@@ -55,6 +55,51 @@ func (s *PostgresStore) UpsertGuildConfig(ctx context.Context, cfg GuildConfig) 
 	return nil
 }
 
+// ListGuildConfigs returns every guild config for the guild, ordered by results channel,
+// including tournament name and format from a LEFT JOIN on tournaments.
+func (s *PostgresStore) ListGuildConfigs(ctx context.Context, guildID string) ([]GuildConfig, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT gc.id, gc.guild_id, gc.tournament_id, gc.round, gc.results_channel_id, gc.notification_channel_id,
+		       t.name, t.format
+		FROM guild_config gc
+		LEFT JOIN tournaments t ON t.id = gc.tournament_id
+		WHERE gc.guild_id = $1
+		ORDER BY gc.results_channel_id
+	`, guildID)
+	if err != nil {
+		return nil, fmt.Errorf("ListGuildConfigs: %w", err)
+	}
+	defer rows.Close()
+
+	var cfgs []GuildConfig
+	for rows.Next() {
+		var cfg GuildConfig
+		if err := rows.Scan(
+			&cfg.ID, &cfg.GuildID, &cfg.TournamentID, &cfg.Round,
+			&cfg.ResultsChannelID, &cfg.NotificationChannelID,
+			&cfg.TournamentName, &cfg.Format,
+		); err != nil {
+			return nil, fmt.Errorf("ListGuildConfigs: %w", err)
+		}
+		cfgs = append(cfgs, cfg)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("ListGuildConfigs: %w", err)
+	}
+	return cfgs, nil
+}
+
+// DeleteGuildConfig removes the config for the guild and results channel.
+// Deleting a row that does not exist is not an error.
+func (s *PostgresStore) DeleteGuildConfig(ctx context.Context, guildID, channelID string) error {
+	if _, err := s.pool.Exec(ctx,
+		`DELETE FROM guild_config WHERE guild_id = $1 AND results_channel_id = $2`,
+		guildID, channelID); err != nil {
+		return fmt.Errorf("DeleteGuildConfig: %w", err)
+	}
+	return nil
+}
+
 // EnsureGuild inserts a guilds row if one does not already exist.
 // Must be called before UpsertGuildConfig - guild_config.guild_id has an FK to guilds.
 func (s *PostgresStore) EnsureGuild(ctx context.Context, guildID string) error {

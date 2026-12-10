@@ -1,0 +1,12 @@
+{{define "content"}}
+<section>
+<h1>Your servers</h1>
+{{if .Guilds}}
+<ul class="guilds">
+{{range .Guilds}}<li><a href="/admin/guilds/{{.ID}}">{{.Name}}</a></li>
+{{end}}</ul>
+{{else}}
+<p>You are not an administrator of any server PickemsBot is in.</p>
+{{end}}
+</section>
+{{end}}

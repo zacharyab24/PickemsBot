@@ -9,12 +9,14 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"pickems-bot/models"
 	"pickems-bot/sources"
 	"pickems-bot/store"
 	"pickems-bot/tournament"
 
+	"github.com/jackc/pgx/v5"
 	"golang.org/x/time/rate"
 )
 
@@ -32,6 +34,12 @@ type MockStore struct {
 	GuildConfig      store.GuildConfig
 	// UpsertedGuildConfig captures the last config passed to UpsertGuildConfig, for assertions.
 	UpsertedGuildConfig *store.GuildConfig
+	// GuildConfigs is returned by ListGuildConfigs.
+	GuildConfigs []store.GuildConfig
+	// AdminSessions backs the admin session methods, keyed by token hash.
+	AdminSessions map[string]store.AdminSession
+	// DeletedGuildConfig records the (guildID, channelID) last passed to DeleteGuildConfig.
+	DeletedGuildConfig *[2]string
 	// TournamentStillReferencedResult is returned by TournamentStillReferenced.
 	TournamentStillReferencedResult bool
 	// ListTrackedTournamentIDsResult is returned by ListTrackedTournamentIDs.
@@ -42,6 +50,9 @@ type MockStore struct {
 	PingError                      error
 	GetGuildConfigError            error
 	UpsertGuildConfigError         error
+	ListGuildConfigsError          error
+	CreateAdminSessionError        error
+	DeleteGuildConfigError         error
 	TournamentStillReferencedError error
 	ListTrackedTournamentIDsError  error
 	EnsureScheduledMatchesError    error
@@ -129,6 +140,44 @@ func (m *MockStore) UpsertGuildConfig(ctx context.Context, cfg store.GuildConfig
 	m.UpsertedGuildConfig = &cfg
 	return m.UpsertGuildConfigError
 }
+
+// ListGuildConfigs implements store.Interface.
+func (m *MockStore) ListGuildConfigs(ctx context.Context, guildID string) ([]store.GuildConfig, error) {
+	return m.GuildConfigs, m.ListGuildConfigsError
+}
+
+// DeleteGuildConfig implements store.Interface.
+func (m *MockStore) DeleteGuildConfig(ctx context.Context, guildID, channelID string) error {
+	m.DeletedGuildConfig = &[2]string{guildID, channelID}
+	return m.DeleteGuildConfigError
+}
+
+// CreateAdminSession implements store.Interface.
+func (m *MockStore) CreateAdminSession(_ context.Context, tokenHash string, sess store.AdminSession) error {
+	if m.AdminSessions == nil {
+		m.AdminSessions = make(map[string]store.AdminSession)
+	}
+	m.AdminSessions[tokenHash] = sess
+	return m.CreateAdminSessionError
+}
+
+// GetAdminSession implements store.Interface.
+func (m *MockStore) GetAdminSession(_ context.Context, tokenHash string) (store.AdminSession, error) {
+	sess, ok := m.AdminSessions[tokenHash]
+	if !ok || !sess.ExpiresAt.After(time.Now()) {
+		return store.AdminSession{}, pgx.ErrNoRows
+	}
+	return sess, nil
+}
+
+// DeleteAdminSession implements store.Interface.
+func (m *MockStore) DeleteAdminSession(_ context.Context, tokenHash string) error {
+	delete(m.AdminSessions, tokenHash)
+	return nil
+}
+
+// DeleteExpiredAdminSessions implements store.Interface.
+func (m *MockStore) DeleteExpiredAdminSessions(_ context.Context) error { return nil }
 
 // EnsureGuild implements store.Interface.
 func (m *MockStore) EnsureGuild(ctx context.Context, guildID string) error {

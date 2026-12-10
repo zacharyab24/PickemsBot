@@ -18,6 +18,7 @@ import (
 	"pickems-bot/store"
 	"pickems-bot/tournament"
 
+	"github.com/jackc/pgx/v5"
 	"golang.org/x/time/rate"
 )
 
@@ -1261,3 +1262,121 @@ func TestFinishConfigChange_RunsFormatDetectionThenPopulate(t *testing.T) {
 }
 
 // endregion
+
+func TestListConfigs_ReturnsStoreRows(t *testing.T) {
+	mockStore := NewMockStore("swiss", "test_round")
+	mockStore.GuildConfigs = []store.GuildConfig{{GuildID: testGuildID}, {GuildID: testGuildID}}
+	api := NewTestApp(mockStore)
+
+	got, err := api.ListConfigs(bg(), testGuildID)
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if len(got) != 2 {
+		t.Errorf("expected 2 configs, got %d", len(got))
+	}
+}
+
+func TestListConfigs_StoreError(t *testing.T) {
+	mockStore := NewMockStore("swiss", "test_round")
+	mockStore.ListGuildConfigsError = errors.New("boom")
+	api := NewTestApp(mockStore)
+
+	if _, err := api.ListConfigs(bg(), testGuildID); err == nil {
+		t.Error("expected an error")
+	}
+}
+
+func TestRemoveConfig_UnreferencedTournament_Unsubscribes(t *testing.T) {
+	mockStore := NewMockStore("swiss", "test_round")
+	api := NewTestApp(mockStore)
+	api.MonitoringPool.Entries[1] = &PoolEntry{}
+
+	if err := api.RemoveConfig(bg(), testGuildID, "chan-1"); err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if mockStore.DeletedGuildConfig == nil || *mockStore.DeletedGuildConfig != [2]string{testGuildID, "chan-1"} {
+		t.Errorf("unexpected delete call: %v", mockStore.DeletedGuildConfig)
+	}
+	if _, ok := api.MonitoringPool.Entries[1]; ok {
+		t.Error("expected tournament to be unsubscribed")
+	}
+}
+
+func TestRemoveConfig_StillReferenced_KeepsSubscription(t *testing.T) {
+	mockStore := NewMockStore("swiss", "test_round")
+	mockStore.TournamentStillReferencedResult = true
+	api := NewTestApp(mockStore)
+	api.MonitoringPool.Entries[1] = &PoolEntry{}
+
+	if err := api.RemoveConfig(bg(), testGuildID, "chan-1"); err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if _, ok := api.MonitoringPool.Entries[1]; !ok {
+		t.Error("expected tournament to stay subscribed")
+	}
+}
+
+func TestRemoveConfig_NoConfig_Noop(t *testing.T) {
+	mockStore := NewMockStore("swiss", "test_round")
+	mockStore.GetGuildConfigError = pgx.ErrNoRows
+	api := NewTestApp(mockStore)
+
+	if err := api.RemoveConfig(bg(), testGuildID, "chan-1"); err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if mockStore.DeletedGuildConfig != nil {
+		t.Error("expected no delete call")
+	}
+}
+
+func TestRemoveConfig_DeleteError(t *testing.T) {
+	mockStore := NewMockStore("swiss", "test_round")
+	mockStore.DeleteGuildConfigError = errors.New("boom")
+	api := NewTestApp(mockStore)
+
+	if err := api.RemoveConfig(bg(), testGuildID, "chan-1"); err == nil {
+		t.Error("expected an error")
+	}
+}
+
+func TestSetConfigNotificationChannel_KeepsTournamentAndRound(t *testing.T) {
+	mockStore := NewMockStore("swiss", "test_round")
+	api := NewTestApp(mockStore)
+	notif := "notif-1"
+
+	if err := api.SetConfigNotificationChannel(bg(), testGuildID, "chan-1", &notif); err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	got := mockStore.UpsertedGuildConfig
+	if got == nil || got.NotificationChannelID == nil || *got.NotificationChannelID != notif {
+		t.Fatalf("expected notification channel to be upserted, got %+v", got)
+	}
+	if got.TournamentID == nil || *got.TournamentID != 1 || got.Round == nil || *got.Round != "test_round" {
+		t.Error("expected tournament and round to be preserved")
+	}
+}
+
+func TestSetConfigNotificationChannel_NewChannel_NoExistingRow(t *testing.T) {
+	mockStore := NewMockStore("swiss", "test_round")
+	mockStore.GetGuildConfigError = pgx.ErrNoRows
+	api := NewTestApp(mockStore)
+	notif := "notif-1"
+
+	if err := api.SetConfigNotificationChannel(bg(), testGuildID, "chan-1", &notif); err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if mockStore.UpsertedGuildConfig == nil || *mockStore.UpsertedGuildConfig.ResultsChannelID != "chan-1" {
+		t.Error("expected a new row keyed on the channel")
+	}
+}
+
+func TestSetConfigNotificationChannel_UpsertError(t *testing.T) {
+	mockStore := NewMockStore("swiss", "test_round")
+	mockStore.UpsertGuildConfigError = errors.New("boom")
+	api := NewTestApp(mockStore)
+
+	if err := api.SetConfigNotificationChannel(bg(), testGuildID, "chan-1", nil); err == nil {
+		t.Error("expected an error")
+	}
+}

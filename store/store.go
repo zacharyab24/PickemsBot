@@ -30,7 +30,15 @@ type Interface interface {
 	EnsureGuild(ctx context.Context, guildID string) error
 	GetGuildConfig(ctx context.Context, guildID, channelID string) (GuildConfig, error)
 	UpsertGuildConfig(ctx context.Context, cfg GuildConfig) error
+	ListGuildConfigs(ctx context.Context, guildID string) ([]GuildConfig, error)
+	DeleteGuildConfig(ctx context.Context, guildID, channelID string) error
 	TournamentStillReferenced(ctx context.Context, tournamentID int) (bool, error)
+
+	// Admin web page sessions
+	CreateAdminSession(ctx context.Context, tokenHash string, sess AdminSession) error
+	GetAdminSession(ctx context.Context, tokenHash string) (AdminSession, error)
+	DeleteAdminSession(ctx context.Context, tokenHash string) error
+	DeleteExpiredAdminSessions(ctx context.Context) error
 	ListTrackedTournamentIDs(ctx context.Context) ([]int, error)
 
 	// Match data

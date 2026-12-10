@@ -35,3 +35,16 @@ type Team struct {
 	Name       string
 	VRSRanking int
 }
+
+// GuildRef identifies a Discord guild by id and display name.
+type GuildRef struct {
+	ID   string
+	Name string
+}
+
+// ChannelInfo is a Discord channel or thread a config can be attached to.
+type ChannelInfo struct {
+	ID       string
+	Name     string
+	IsThread bool
+}

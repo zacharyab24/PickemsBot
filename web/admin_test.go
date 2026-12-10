@@ -1,0 +1,644 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"pickems-bot/app"
+	"pickems-bot/store"
+)
+
+type fakeDirectory struct {
+	botGuilds []app.GuildRef
+	admins    map[string]bool // guildID -> is admin
+	adminErr  error
+	channels  []app.ChannelInfo
+}
+
+func (f *fakeDirectory) BotGuilds() ([]app.GuildRef, error) { return f.botGuilds, nil }
+func (f *fakeDirectory) IsGuildAdmin(guildID, _ string) (bool, error) {
+	return f.admins[guildID], f.adminErr
+}
+func (f *fakeDirectory) GuildChannels(string) ([]app.ChannelInfo, error) { return f.channels, nil }
+
+type adminEnv struct {
+	t        *testing.T
+	srv      *Server
+	handler  http.Handler
+	store    *app.MockStore
+	dir      *fakeDirectory
+	discord  *httptest.Server
+	mu       sync.Mutex
+	revoked  bool
+	tokenErr bool
+}
+
+func newAdminEnv(t *testing.T) *adminEnv {
+	t.Helper()
+	e := &adminEnv{t: t}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/oauth2/token", func(w http.ResponseWriter, r *http.Request) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if e.tokenErr || r.FormValue("code") != "good-code" {
+			http.Error(w, "bad", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"access_token": "tok"})
+	})
+	mux.HandleFunc("/oauth2/token/revoke", func(w http.ResponseWriter, r *http.Request) {
+		e.mu.Lock()
+		e.revoked = r.FormValue("token") == "tok"
+		e.mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/users/@me", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"id": "user-1", "username": "alice"})
+	})
+	mux.HandleFunc("/users/@me/guilds", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{"id": "g1", "name": "Guild One", "permissions": "8"},
+			{"id": "g2", "name": "Not Admin", "permissions": "0"},
+			{"id": "g3", "name": "Bot Missing", "permissions": "8"},
+			{"id": "g4", "name": "Big Perms", "permissions": "2199023255551"},
+		})
+	})
+	e.discord = httptest.NewServer(mux)
+	t.Cleanup(e.discord.Close)
+
+	e.store = app.NewMockStore("swiss", "Playoffs")
+	format := "swiss"
+	e.store.Tournaments = []store.Tournament{
+		{ID: 2, Source: "pandascore", ExternalID: "2", SeriesID: "2", Name: "New Event", Round: "Playoffs", Format: &format},
+		{ID: 3, Source: "pandascore", ExternalID: "2", SeriesID: "2", Name: "New Event", Round: "Finals", Format: &format},
+	}
+	channelID := "chan-1"
+	tName, round := "Old Event", "Stage 1"
+	e.store.GuildConfigs = []store.GuildConfig{{GuildID: "g1", ResultsChannelID: &channelID, TournamentName: &tName, Round: &round}}
+
+	e.dir = &fakeDirectory{
+		botGuilds: []app.GuildRef{{ID: "g1"}, {ID: "g2"}, {ID: "g4"}},
+		admins:    map[string]bool{"g1": true, "g4": true},
+		channels:  []app.ChannelInfo{{ID: "chan-1", Name: "general"}, {ID: "chan-2", Name: "major"}, {ID: "th-1", Name: "general > cologne", IsThread: true}},
+	}
+
+	srv, h, err := buildServer(Config{
+		API: app.NewTestApp(e.store),
+		Admin: &AdminConfig{
+			ClientID:     "client-id",
+			ClientSecret: "client-secret",
+			RedirectURL:  "http://example.test/admin/callback",
+			Directory:    e.dir,
+			SessionTTL:   time.Hour,
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildServer: %v", err)
+	}
+	srv.admin.oauth.apiBase = e.discord.URL
+	e.srv, e.handler = srv, h
+	return e
+}
+
+func (e *adminEnv) do(req *http.Request) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	e.handler.ServeHTTP(rec, req)
+	return rec
+}
+
+// login runs the real login and callback handlers and returns the session cookie and csrf token.
+func (e *adminEnv) login() (*http.Cookie, string) {
+	e.t.Helper()
+	rec := e.do(httptest.NewRequest(http.MethodGet, "/admin/login", nil))
+	if rec.Code != http.StatusFound {
+		e.t.Fatalf("login: expected 302, got %d", rec.Code)
+	}
+	var stateC *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == stateCookie {
+			stateC = c
+		}
+	}
+	loc, err := url.Parse(rec.Header().Get("Location"))
+	if err != nil || stateC == nil {
+		e.t.Fatalf("login: bad redirect or missing state cookie")
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/callback?code=good-code&state="+url.QueryEscape(loc.Query().Get("state")), nil)
+	req.AddCookie(stateC)
+	rec = e.do(req)
+	if rec.Code != http.StatusSeeOther {
+		e.t.Fatalf("callback: expected 303, got %d: %s", rec.Code, rec.Body.String())
+	}
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookie && c.Value != "" {
+			sess, err := e.store.GetAdminSession(req.Context(), hashToken(c.Value))
+			if err != nil {
+				e.t.Fatalf("session not stored: %v", err)
+			}
+			return c, sess.CSRFToken
+		}
+	}
+	e.t.Fatal("callback did not set a session cookie")
+	return nil, ""
+}
+
+func authed(method, target string, body string, c *http.Cookie, csrf string) *http.Request {
+	var req *http.Request
+	if body != "" {
+		req = httptest.NewRequest(method, target, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	} else {
+		req = httptest.NewRequest(method, target, nil)
+	}
+	req.AddCookie(c)
+	if csrf != "" {
+		req.Header.Set("X-CSRF-Token", csrf)
+	}
+	return req
+}
+
+func TestAdminDisabledWithoutConfig(t *testing.T) {
+	h, err := newHandler(Config{})
+	if err != nil {
+		t.Fatalf("newHandler: %v", err)
+	}
+	for _, path := range []string{"/admin/", "/static/htmx.min.js"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s: expected 404 with admin disabled, got %d", path, rec.Code)
+		}
+	}
+}
+
+func TestNewAdminState_Validation(t *testing.T) {
+	dir := &fakeDirectory{}
+	cases := map[string]AdminConfig{
+		"missing client id": {ClientSecret: "s", RedirectURL: "http://x.test/admin/callback", Directory: dir},
+		"missing secret":    {ClientID: "c", RedirectURL: "http://x.test/admin/callback", Directory: dir},
+		"missing directory": {ClientID: "c", ClientSecret: "s", RedirectURL: "http://x.test/admin/callback"},
+		"bad redirect":      {ClientID: "c", ClientSecret: "s", RedirectURL: "not a url", Directory: dir},
+		"non-http redirect": {ClientID: "c", ClientSecret: "s", RedirectURL: "ftp://x.test/cb", Directory: dir},
+	}
+	for name, cfg := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := cfg
+			if _, err := newAdminState(&cfg); err == nil {
+				t.Error("expected an error")
+			}
+		})
+	}
+}
+
+func TestNewAdminState_SecureCookiesFollowScheme(t *testing.T) {
+	a, err := newAdminState(&AdminConfig{ClientID: "c", ClientSecret: "s", RedirectURL: "https://x.test/admin/callback", Directory: &fakeDirectory{}})
+	if err != nil || !a.secureCookies {
+		t.Errorf("expected secure cookies for https, got (%v, %v)", a, err)
+	}
+	if a.sessionTTL != defaultSessionTTL {
+		t.Errorf("expected default session ttl, got %v", a.sessionTTL)
+	}
+}
+
+func TestIndex_UnauthenticatedShowsLogin(t *testing.T) {
+	e := newAdminEnv(t)
+	rec := e.do(httptest.NewRequest(http.MethodGet, "/admin/", nil))
+
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Sign in with Discord") {
+		t.Fatalf("expected login page, got %d", rec.Code)
+	}
+	for header, want := range map[string]string{
+		"X-Content-Type-Options": "nosniff",
+		"Cache-Control":          "no-store",
+	} {
+		if got := rec.Header().Get(header); got != want {
+			t.Errorf("%s: got %q, want %q", header, got, want)
+		}
+	}
+	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+		t.Error("expected a CSP that forbids framing")
+	}
+}
+
+func TestStaticHTMX_Served(t *testing.T) {
+	e := newAdminEnv(t)
+	rec := e.do(httptest.NewRequest(http.MethodGet, "/static/htmx.min.js", nil))
+
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "htmx") {
+		t.Fatalf("expected htmx script, got %d", rec.Code)
+	}
+}
+
+func TestLogin_RedirectsToDiscordWithState(t *testing.T) {
+	e := newAdminEnv(t)
+	rec := e.do(httptest.NewRequest(http.MethodGet, "/admin/login", nil))
+
+	loc, err := url.Parse(rec.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := loc.Query()
+	if q.Get("client_id") != "client-id" || q.Get("scope") != "identify guilds" || q.Get("response_type") != "code" {
+		t.Errorf("unexpected authorize params: %v", q)
+	}
+	if q.Get("redirect_uri") != "http://example.test/admin/callback" || q.Get("state") == "" {
+		t.Errorf("missing redirect_uri or state: %v", q)
+	}
+
+	var stateC *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == stateCookie {
+			stateC = c
+		}
+	}
+	if stateC == nil || stateC.Value != q.Get("state") {
+		t.Fatal("expected a state cookie matching the state parameter")
+	}
+	if !stateC.HttpOnly || stateC.SameSite != http.SameSiteLaxMode || stateC.Path != "/admin" {
+		t.Errorf("state cookie flags wrong: %+v", stateC)
+	}
+}
+
+func TestCallback_RejectsBadState(t *testing.T) {
+	e := newAdminEnv(t)
+
+	noCookie := e.do(httptest.NewRequest(http.MethodGet, "/admin/callback?code=good-code&state=abc", nil))
+	if noCookie.Code != http.StatusBadRequest {
+		t.Errorf("missing state cookie: expected 400, got %d", noCookie.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/callback?code=good-code&state=other", nil)
+	req.AddCookie(&http.Cookie{Name: stateCookie, Value: "abc"})
+	if rec := e.do(req); rec.Code != http.StatusBadRequest {
+		t.Errorf("mismatched state: expected 400, got %d", rec.Code)
+	}
+	if len(e.store.AdminSessions) != 0 {
+		t.Error("no session should be created on a bad state")
+	}
+}
+
+func TestCallback_DeclinedConsentShowsLogin(t *testing.T) {
+	e := newAdminEnv(t)
+	req := httptest.NewRequest(http.MethodGet, "/admin/callback?error=access_denied&state=abc", nil)
+	req.AddCookie(&http.Cookie{Name: stateCookie, Value: "abc"})
+	rec := e.do(req)
+
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "cancelled") {
+		t.Errorf("expected login page with a cancelled message, got %d", rec.Code)
+	}
+}
+
+func TestCallback_ExchangeFailure(t *testing.T) {
+	e := newAdminEnv(t)
+	e.mu.Lock()
+	e.tokenErr = true
+	e.mu.Unlock()
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/callback?code=good-code&state=abc", nil)
+	req.AddCookie(&http.Cookie{Name: stateCookie, Value: "abc"})
+	if rec := e.do(req); rec.Code != http.StatusBadGateway {
+		t.Errorf("expected 502, got %d", rec.Code)
+	}
+}
+
+func TestCallback_StoresOnlyAdminGuildsTheBotIsIn(t *testing.T) {
+	e := newAdminEnv(t)
+	c, _ := e.login()
+
+	sess, err := e.store.GetAdminSession(context.Background(), hashToken(c.Value))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, g := range sess.Guilds {
+		ids = append(ids, g.ID)
+	}
+	if strings.Join(ids, ",") != "g1,g4" {
+		t.Errorf("expected guilds g1,g4, got %v", ids)
+	}
+	if sess.UserID != "user-1" || sess.Username != "alice" {
+		t.Errorf("unexpected user: %+v", sess)
+	}
+	if !c.HttpOnly || c.SameSite != http.SameSiteLaxMode || c.Secure {
+		t.Errorf("session cookie flags wrong for http redirect: %+v", c)
+	}
+	if _, ok := e.store.AdminSessions[c.Value]; ok {
+		t.Error("the raw cookie value must not be the stored key")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.revoked {
+		t.Error("expected the access token to be revoked after login")
+	}
+}
+
+func TestIndex_ListsAdminGuilds(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+
+	rec := e.do(authed(http.MethodGet, "/admin/", "", c, ""))
+	body := rec.Body.String()
+	for _, want := range []string{"Guild One", "Big Perms", "alice", csrf} {
+		if !strings.Contains(body, want) {
+			t.Errorf("expected body to contain %q", want)
+		}
+	}
+	for _, unwanted := range []string{"Not Admin", "Bot Missing"} {
+		if strings.Contains(body, unwanted) {
+			t.Errorf("body should not contain %q", unwanted)
+		}
+	}
+}
+
+func TestGuildPage_RendersConfigsAndChannels(t *testing.T) {
+	e := newAdminEnv(t)
+	c, _ := e.login()
+
+	rec := e.do(authed(http.MethodGet, "/admin/guilds/g1", "", c, ""))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"Old Event", "Stage 1", "#major", "(thread) general &gt; cologne", "New Event", "Coming soon"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("expected body to contain %q", want)
+		}
+	}
+	if !strings.Contains(body, `disabled`) {
+		t.Error("expected the notification channel control to be disabled")
+	}
+}
+
+func TestGuildRoute_AccessControl(t *testing.T) {
+	e := newAdminEnv(t)
+	c, _ := e.login()
+
+	t.Run("no session redirects to login", func(t *testing.T) {
+		rec := e.do(httptest.NewRequest(http.MethodGet, "/admin/guilds/g1", nil))
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/admin/" {
+			t.Errorf("got %d %q", rec.Code, rec.Header().Get("Location"))
+		}
+	})
+	t.Run("no session htmx gets HX-Redirect", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/admin/guilds/g1/rounds", nil)
+		req.Header.Set("HX-Request", "true")
+		rec := e.do(req)
+		if rec.Code != http.StatusUnauthorized || rec.Header().Get("HX-Redirect") != "/admin/" {
+			t.Errorf("got %d %q", rec.Code, rec.Header().Get("HX-Redirect"))
+		}
+	})
+	t.Run("guild not in session is 404", func(t *testing.T) {
+		for _, g := range []string{"g2", "g3", "unknown"} {
+			if rec := e.do(authed(http.MethodGet, "/admin/guilds/"+g, "", c, "")); rec.Code != http.StatusNotFound {
+				t.Errorf("%s: expected 404, got %d", g, rec.Code)
+			}
+		}
+	})
+	t.Run("demoted since login is 404", func(t *testing.T) {
+		e.dir.admins["g1"] = false
+		defer func() { e.dir.admins["g1"] = true }()
+		if rec := e.do(authed(http.MethodGet, "/admin/guilds/g1", "", c, "")); rec.Code != http.StatusNotFound {
+			t.Errorf("expected 404, got %d", rec.Code)
+		}
+	})
+	t.Run("discord lookup failure is 404", func(t *testing.T) {
+		e.dir.adminErr = errors.New("discord down")
+		defer func() { e.dir.adminErr = nil }()
+		if rec := e.do(authed(http.MethodGet, "/admin/guilds/g1", "", c, "")); rec.Code != http.StatusNotFound {
+			t.Errorf("expected 404, got %d", rec.Code)
+		}
+	})
+	t.Run("expired session", func(t *testing.T) {
+		for k, v := range e.store.AdminSessions {
+			v.ExpiresAt = time.Now().Add(-time.Minute)
+			e.store.AdminSessions[k] = v
+		}
+		rec := e.do(authed(http.MethodGet, "/admin/guilds/g1", "", c, ""))
+		if rec.Code != http.StatusSeeOther {
+			t.Errorf("expected redirect to login, got %d", rec.Code)
+		}
+	})
+}
+
+func TestSaveChannel_Success(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+
+	rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels", "channel_id=chan-2&tournament=New+Event&round=Playoffs", c, csrf))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Saved.") {
+		t.Fatalf("expected saved partial, got %d: %s", rec.Code, rec.Body.String())
+	}
+	got := e.store.UpsertedGuildConfig
+	if got == nil || got.GuildID != "g1" || *got.ResultsChannelID != "chan-2" || *got.TournamentID != 2 {
+		t.Errorf("unexpected upsert: %+v", got)
+	}
+	if strings.Contains(rec.Body.String(), "<html") {
+		t.Error("expected a partial, not a full page")
+	}
+}
+
+func TestSaveChannel_Rejections(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+
+	cases := []struct {
+		name, body, want string
+	}{
+		{"missing fields", "channel_id=chan-2", "Choose a channel, tournament and round."},
+		{"channel from another guild", "channel_id=other-guild-chan&tournament=New+Event&round=Playoffs", "does not belong to this server"},
+		{"unknown tournament", "channel_id=chan-2&tournament=Nope&round=Playoffs", "not found"},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			e.store.UpsertedGuildConfig = nil
+			rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels", tt.body, c, csrf))
+			if !strings.Contains(rec.Body.String(), tt.want) {
+				t.Errorf("expected %q in body, got %s", tt.want, rec.Body.String())
+			}
+			if e.store.UpsertedGuildConfig != nil {
+				t.Error("nothing should be saved")
+			}
+		})
+	}
+}
+
+func TestWrites_RequireCSRF(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+	form := "channel_id=chan-2&tournament=New+Event&round=Playoffs"
+
+	t.Run("missing token", func(t *testing.T) {
+		if rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels", form, c, "")); rec.Code != http.StatusForbidden {
+			t.Errorf("expected 403, got %d", rec.Code)
+		}
+	})
+	t.Run("wrong token", func(t *testing.T) {
+		if rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels", form, c, "wrong")); rec.Code != http.StatusForbidden {
+			t.Errorf("expected 403, got %d", rec.Code)
+		}
+	})
+	t.Run("cross-site fetch metadata", func(t *testing.T) {
+		req := authed(http.MethodPost, "/admin/guilds/g1/channels", form, c, csrf)
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		if rec := e.do(req); rec.Code != http.StatusForbidden {
+			t.Errorf("expected 403, got %d", rec.Code)
+		}
+	})
+	t.Run("remove without token", func(t *testing.T) {
+		if rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels/chan-1/remove", "", c, "")); rec.Code != http.StatusForbidden {
+			t.Errorf("expected 403, got %d", rec.Code)
+		}
+	})
+	if e.store.UpsertedGuildConfig != nil || e.store.DeletedGuildConfig != nil {
+		t.Error("no write should have happened")
+	}
+}
+
+func TestSaveChannel_OtherGuildIsForbiddenEvenWithValidSession(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+
+	rec := e.do(authed(http.MethodPost, "/admin/guilds/g2/channels", "channel_id=chan-2&tournament=New+Event&round=Playoffs", c, csrf))
+	if rec.Code != http.StatusNotFound || e.store.UpsertedGuildConfig != nil {
+		t.Errorf("expected 404 and no write, got %d", rec.Code)
+	}
+}
+
+func TestRemoveChannel(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+
+	rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels/chan-1/remove", "", c, csrf))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Removed.") {
+		t.Fatalf("expected removed partial, got %d", rec.Code)
+	}
+	if e.store.DeletedGuildConfig == nil || *e.store.DeletedGuildConfig != [2]string{"g1", "chan-1"} {
+		t.Errorf("unexpected delete: %v", e.store.DeletedGuildConfig)
+	}
+}
+
+func TestRemoveChannel_StoreError(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+	e.store.DeleteGuildConfigError = errors.New("boom")
+
+	rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels/chan-1/remove", "", c, csrf))
+	if !strings.Contains(rec.Body.String(), "Could not remove") {
+		t.Errorf("expected an error message, got %s", rec.Body.String())
+	}
+}
+
+func TestRounds_ReturnsOptions(t *testing.T) {
+	e := newAdminEnv(t)
+	c, _ := e.login()
+
+	rec := e.do(authed(http.MethodGet, "/admin/guilds/g1/rounds?tournament=New+Event", "", c, ""))
+	body := rec.Body.String()
+	if rec.Code != http.StatusOK || !strings.Contains(body, `value="Playoffs"`) || !strings.Contains(body, `value="Finals"`) {
+		t.Errorf("unexpected rounds partial: %d %s", rec.Code, body)
+	}
+}
+
+func TestRounds_StoreError(t *testing.T) {
+	e := newAdminEnv(t)
+	c, _ := e.login()
+	e.store.ListRoundsError = errors.New("boom")
+
+	if rec := e.do(authed(http.MethodGet, "/admin/guilds/g1/rounds?tournament=x", "", c, "")); rec.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rec.Code)
+	}
+}
+
+func TestLogout(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+
+	bad := authed(http.MethodPost, "/admin/logout", "csrf_token=wrong", c, "")
+	if rec := e.do(bad); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without a valid token, got %d", rec.Code)
+	}
+
+	good := authed(http.MethodPost, "/admin/logout", "csrf_token="+csrf, c, "")
+	rec := e.do(good)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("expected 303, got %d", rec.Code)
+	}
+	if len(e.store.AdminSessions) != 0 {
+		t.Error("expected the session to be deleted server-side")
+	}
+	if rec := e.do(authed(http.MethodGet, "/admin/guilds/g1", "", c, "")); rec.Code != http.StatusSeeOther {
+		t.Errorf("expected the old cookie to stop working, got %d", rec.Code)
+	}
+}
+
+func TestLogout_WithoutSessionJustClearsCookie(t *testing.T) {
+	e := newAdminEnv(t)
+	rec := e.do(httptest.NewRequest(http.MethodPost, "/admin/logout", nil))
+	if rec.Code != http.StatusSeeOther {
+		t.Errorf("expected 303, got %d", rec.Code)
+	}
+}
+
+func TestGuildPage_StoreFailureIs500(t *testing.T) {
+	e := newAdminEnv(t)
+	c, _ := e.login()
+	e.store.ListGuildConfigsError = errors.New("boom")
+
+	if rec := e.do(authed(http.MethodGet, "/admin/guilds/g1", "", c, "")); rec.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rec.Code)
+	}
+}
+
+func TestDiscordUserGuild_IsAdmin(t *testing.T) {
+	cases := map[string]bool{
+		"8":             true,
+		"0":             false,
+		"32":            false, // Manage Server alone is not enough
+		"40":            true,
+		"2199023255551": true,
+		"not-a-number":  false,
+		"":              false,
+	}
+	for perms, want := range cases {
+		if got := (discordUserGuild{Permissions: perms}).isAdmin(); got != want {
+			t.Errorf("permissions %q: got %v, want %v", perms, got, want)
+		}
+	}
+}
+
+func TestHashToken_DeterministicAndDistinct(t *testing.T) {
+	first, second := hashToken("a"), hashToken("a")
+	if first != second || first == hashToken("b") || first == "a" {
+		t.Error("hashToken must be deterministic, collision-free for distinct inputs, and not the identity")
+	}
+}
+
+func TestWebhookRoute_OnlyWhenPageSet(t *testing.T) {
+	without, _ := newHandler(Config{})
+	rec := httptest.NewRecorder()
+	without.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/webhooks/liquipedia", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("expected 404 without a Liquipedia page, got %d", rec.Code)
+	}
+
+	with, _ := newHandler(Config{Page: "Some/Page"})
+	rec = httptest.NewRecorder()
+	with.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/webhooks/liquipedia", nil))
+	if rec.Code == http.StatusNotFound {
+		t.Error("expected the webhook route to be registered when a page is set")
+	}
+}
