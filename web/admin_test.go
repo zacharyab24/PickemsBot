@@ -14,6 +14,8 @@ import (
 
 	"pickems-bot/app"
 	"pickems-bot/store"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type fakeDirectory struct {
@@ -473,6 +475,17 @@ func TestSaveChannel_Rejections(t *testing.T) {
 				t.Error("nothing should be saved")
 			}
 		})
+	}
+}
+
+func TestSaveChannel_TournamentAlreadyTrackedInAnotherChannel(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+	e.store.UpsertGuildConfigError = &pgconn.PgError{Code: "23505"}
+
+	rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels", "channel_id=chan-2&tournament=New+Event&round=Playoffs", c, csrf))
+	if !strings.Contains(rec.Body.String(), "already tracked in another channel") {
+		t.Errorf("expected the duplicate tournament message, got %s", rec.Body.String())
 	}
 }
 

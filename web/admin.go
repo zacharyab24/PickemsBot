@@ -1,7 +1,5 @@
 /* admin.go
  * Admin settings pages: server-rendered html/template with htmx for partial updates.
- * Every guild-scoped route re-checks, live against Discord, that the signed-in user
- * is an administrator of a guild the bot is in.
  * Author: Zachary Bower
  */
 
@@ -169,9 +167,8 @@ func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 // guildHandler serves a guild-scoped route once the caller is verified as an admin of that guild.
 type guildHandler func(w http.ResponseWriter, r *http.Request, sess store.AdminSession, guild store.AdminGuild)
 
-// guildRoute authenticates the session, verifies the CSRF token on writes, and
-// confirms live against Discord that the user is still an administrator of a
-// guild the bot is in. Anything else is a 404 so guild existence is not leaked.
+// guildRoute checks the session, CSRF on writes, and live Discord admin status.
+// Failures are a 404 so guild existence is not leaked.
 func (s *Server) guildRoute(h guildHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		sess, _, ok := s.currentSession(r)

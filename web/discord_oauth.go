@@ -84,7 +84,7 @@ func (c *oauthClient) exchangeCode(ctx context.Context, code string) (string, er
 	return out.AccessToken, nil
 }
 
-// revoke invalidates the access token. Best effort: the token is short-lived and never stored.
+// revoke invalidates the access token, best effort.
 func (c *oauthClient) revoke(ctx context.Context, token string) {
 	form := url.Values{}
 	form.Set("token", token)

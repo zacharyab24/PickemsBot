@@ -1,4 +1,4 @@
--- Admin web page sessions. token_hash is the SHA-256 of the cookie value, so a database leak does not expose live sessions.
+-- token_hash is the SHA-256 of the cookie value.
 CREATE TABLE admin_sessions (
     token_hash TEXT        PRIMARY KEY,
     user_id    TEXT        NOT NULL,

@@ -87,8 +87,7 @@ func (b *Bot) IsGuildAdmin(guildID, userID string) (bool, error) {
 	return memberIsAdmin(guild, member), nil
 }
 
-// memberIsAdmin reports whether any of the member's roles, or @everyone (whose
-// role id is the guild id), grants Administrator.
+// memberIsAdmin reports whether a member role or @everyone (role id == guild id) grants Administrator.
 func memberIsAdmin(guild *discordgo.Guild, member *discordgo.Member) bool {
 	held := make(map[string]bool, len(member.Roles)+1)
 	held[guild.ID] = true
@@ -120,9 +119,7 @@ func (b *Bot) GuildChannels(guildID string) ([]app.ChannelInfo, error) {
 	return selectableChannels(channels, threads.Threads), nil
 }
 
-// selectableChannels keeps text and announcement channels plus the given
-// threads, with each group sorted by name. A thread's name is prefixed with
-// its parent channel's name when the parent is known.
+// selectableChannels keeps text channels and threads, each group sorted by name.
 func selectableChannels(channels, threads []*discordgo.Channel) []app.ChannelInfo {
 	names := make(map[string]string, len(channels))
 	var text []app.ChannelInfo

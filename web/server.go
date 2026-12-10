@@ -1,6 +1,5 @@
 /* server.go
- * Contains the HTTP server Start function that listens for incoming connections.
- * Excluded from test coverage as it blocks and requires real network binding.
+ * Builds the HTTP routes (webhook, admin pages) and runs the server. Start blocks on a real listener and is not covered by tests.
  * Author: Zachary Bower
  */
 
@@ -85,7 +84,7 @@ func Start(cfg Config) error {
 		Addr:         cfg.Addr,
 		Handler:      handler,
 		ReadTimeout:  5 * time.Second,
-		WriteTimeout: 20 * time.Second, // the OAuth callback makes several Discord calls
+		WriteTimeout: 20 * time.Second,
 	}
 
 	logger := cfg.Logger
