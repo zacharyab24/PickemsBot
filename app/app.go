@@ -50,6 +50,8 @@ type App struct {
 	liquipediaLimiter *rate.Limiter
 	log               *slog.Logger
 	MonitoringPool    *MonitoringPool
+	// Release is the running version's changelog entry, set by main at startup.
+	Release Release
 
 	// configLocks serialises the read-modify-write sequence in
 	// SetConfigTournament/SetConfigRound/RemoveConfig per (guildID, channelID),
@@ -691,23 +693,6 @@ func (a *App) RemoveConfig(ctx context.Context, guildID, channelID string) error
 		a.unsubscribeIfUnreferenced(ctx, *prev.TournamentID)
 	}
 	return nil
-}
-
-// SetConfigNotificationChannel sets (or clears, when notificationChannelID is
-// nil) the notification channel for a guild/channel, keeping the rest of the
-// config unchanged.
-func (a *App) SetConfigNotificationChannel(ctx context.Context, guildID, channelID string, notificationChannelID *string) error {
-	lock := a.configLock(guildID, channelID)
-	lock.Lock()
-	defer lock.Unlock()
-
-	prev, err := a.Store.GetGuildConfig(ctx, guildID, channelID)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("SetConfigNotificationChannel: %w", err)
-	}
-	return a.upsertConfigField(ctx, guildID, channelID, prev, func(c *store.GuildConfig) {
-		c.NotificationChannelID = notificationChannelID
-	})
 }
 
 // ListTournamentNames returns the distinct tournament names for the /config

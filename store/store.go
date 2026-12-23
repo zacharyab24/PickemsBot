@@ -34,6 +34,12 @@ type Interface interface {
 	DeleteGuildConfig(ctx context.Context, guildID, channelID string) error
 	TournamentStillReferenced(ctx context.Context, tournamentID int) (bool, error)
 
+	// Release notifications
+	GetReleaseChannel(ctx context.Context, guildID string) (string, error)
+	SetReleaseChannel(ctx context.Context, guildID, channelID, currentVersion string) error
+	ListReleaseSubscriptions(ctx context.Context) ([]ReleaseSubscription, error)
+	MarkReleaseAnnounced(ctx context.Context, guildID, version string) error
+
 	// Admin web page sessions
 	CreateAdminSession(ctx context.Context, tokenHash string, sess AdminSession) error
 	GetAdminSession(ctx context.Context, tokenHash string) (AdminSession, error)

@@ -1,5 +1,14 @@
 # Changelog
 
+## 4.1
+
+Set the bot up from your browser, and find out when it changes.
+
+Highlights:
+- New admin page: server administrators can sign in with Discord to choose which channels and threads the bot tracks, and which tournament and round each one follows.
+- New `/config release-notes`: get a post like this one in a channel of your choice each time the bot updates. It is off until you turn it on, here or on the admin page.
+- `/config view` also shows where release notes are posted.
+
 ## 4.0
 
 A ground-up rework of how the bot talks to Discord and stores data. Every `$` prefix command has been replaced by a slash command, results are drawn with Discord components instead of a rendered image, and the bot can now follow a different tournament in each channel.

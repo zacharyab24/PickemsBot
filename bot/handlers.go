@@ -527,6 +527,8 @@ func (b *Bot) guildConfigInteractionHandler(session DiscordSession, i *discordgo
 		b.configSetTournament(session, i, sub)
 	case "set-round":
 		b.configSetRound(session, i, sub)
+	case "release-notes":
+		b.configReleaseNotes(session, i, sub)
 	default:
 		respondEphemeral(session, i.Interaction, "Unknown `/config` subcommand.")
 	}
@@ -552,7 +554,36 @@ func (b *Bot) configView(session DiscordSession, i *discordgo.InteractionCreate)
 	if cfg.Round != nil {
 		round = *cfg.Round
 	}
-	respondEphemeral(session, i.Interaction, fmt.Sprintf("**Configuration for this channel**\nTournament: %s\nRound: %s", tournamentName, round))
+	releaseNotes := "*off*"
+	channelID, err := b.APIPtr.ReleaseChannel(context.Background(), i.GuildID)
+	if err != nil {
+		b.logger().Error("failed to get release notes channel", "error", fmt.Errorf("configView: %w", err))
+		releaseNotes = "*unavailable*"
+	} else if channelID != "" {
+		releaseNotes = "<#" + channelID + ">"
+	}
+	respondEphemeral(session, i.Interaction, fmt.Sprintf("**Configuration for this channel**\nTournament: %s\nRound: %s\n\n**For the whole server**\nRelease notes: %s", tournamentName, round, releaseNotes))
+}
+
+// configReleaseNotes turns release notes on in the given channel, or off when
+// no channel is given.
+func (b *Bot) configReleaseNotes(session DiscordSession, i *discordgo.InteractionCreate, sub *discordgo.ApplicationCommandInteractionDataOption) {
+	var channelID string
+	for _, opt := range sub.Options {
+		if opt.Name == "channel" {
+			channelID = opt.ChannelValue(nil).ID
+		}
+	}
+	if err := b.APIPtr.SetReleaseChannel(context.Background(), i.GuildID, channelID); err != nil {
+		b.logger().Error("failed to set release notes channel", "error", fmt.Errorf("configReleaseNotes: %w", err))
+		respondEphemeral(session, i.Interaction, "Could not change release notes. Try again in a moment.")
+		return
+	}
+	if channelID == "" {
+		respondEphemeral(session, i.Interaction, "Release notes are off for this server.")
+		return
+	}
+	respondEphemeral(session, i.Interaction, fmt.Sprintf("Release notes will be posted in <#%s>, starting with the next update. Make sure I can send messages and embed links there.", channelID))
 }
 
 func (b *Bot) configSetTournament(session DiscordSession, i *discordgo.InteractionCreate, sub *discordgo.ApplicationCommandInteractionDataOption) {

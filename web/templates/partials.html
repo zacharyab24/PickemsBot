@@ -1,5 +1,7 @@
+{{define "flash"}}<div id="flash" hx-swap-oob="true" class="flash{{if .Error}} error{{else if .Notice}} ok{{end}}" role="{{if .Error}}alert{{else}}status{{end}}">{{if .Error}}{{.Error}}{{else}}{{.Notice}}{{end}}</div>{{end}}
+
 {{define "configs_response"}}{{template "configs" .}}
-<div id="flash" hx-swap-oob="true" class="flash{{if .Error}} error{{else if .Notice}} ok{{end}}" role="{{if .Error}}alert{{else}}status{{end}}">{{if .Error}}{{.Error}}{{else}}{{.Notice}}{{end}}</div>
+{{template "flash" .}}
 {{end}}
 
 {{define "configs"}}
@@ -47,3 +49,19 @@
 {{define "rounds"}}<option value="" disabled selected>Choose a round</option>
 {{range .}}<option value="{{.}}">{{.}}</option>
 {{end}}{{end}}
+
+{{define "release_response"}}{{template "release_form" .}}
+{{template "flash" .}}
+{{end}}
+
+{{define "release_form"}}<form hx-post="/admin/guilds/{{.Guild.ID}}/release-notes" hx-target="#release-notes" hx-swap="innerHTML" hx-disabled-elt="find button[type=submit]">
+<label>Channel or thread
+<select name="channel_id">
+<option value="">Off</option>
+{{if .Release.Unlisted}}<option value="{{.Release.ChannelID}}" selected>Archived or unlisted channel ({{.Release.ChannelID}})</option>
+{{end}}{{range .Channels}}<option value="{{.ID}}"{{if eq .ID $.Release.ChannelID}} selected{{end}}>{{if .IsThread}}(thread) {{else}}#{{end}}{{.Name}}</option>
+{{end}}</select>
+</label>
+<button type="submit">Save</button>
+</form>
+{{end}}

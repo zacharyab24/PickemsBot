@@ -1340,47 +1340,6 @@ func TestRemoveConfig_DeleteError(t *testing.T) {
 	}
 }
 
-func TestSetConfigNotificationChannel_KeepsTournamentAndRound(t *testing.T) {
-	mockStore := NewMockStore("swiss", "test_round")
-	api := NewTestApp(mockStore)
-	notif := "notif-1"
-
-	if err := api.SetConfigNotificationChannel(bg(), testGuildID, "chan-1", &notif); err != nil {
-		t.Fatalf("expected no error, got: %v", err)
-	}
-	got := mockStore.UpsertedGuildConfig
-	if got == nil || got.NotificationChannelID == nil || *got.NotificationChannelID != notif {
-		t.Fatalf("expected notification channel to be upserted, got %+v", got)
-	}
-	if got.TournamentID == nil || *got.TournamentID != 1 || got.Round == nil || *got.Round != "test_round" {
-		t.Error("expected tournament and round to be preserved")
-	}
-}
-
-func TestSetConfigNotificationChannel_NewChannel_NoExistingRow(t *testing.T) {
-	mockStore := NewMockStore("swiss", "test_round")
-	mockStore.GetGuildConfigError = pgx.ErrNoRows
-	api := NewTestApp(mockStore)
-	notif := "notif-1"
-
-	if err := api.SetConfigNotificationChannel(bg(), testGuildID, "chan-1", &notif); err != nil {
-		t.Fatalf("expected no error, got: %v", err)
-	}
-	if mockStore.UpsertedGuildConfig == nil || *mockStore.UpsertedGuildConfig.ResultsChannelID != "chan-1" {
-		t.Error("expected a new row keyed on the channel")
-	}
-}
-
-func TestSetConfigNotificationChannel_UpsertError(t *testing.T) {
-	mockStore := NewMockStore("swiss", "test_round")
-	mockStore.UpsertGuildConfigError = errors.New("boom")
-	api := NewTestApp(mockStore)
-
-	if err := api.SetConfigNotificationChannel(bg(), testGuildID, "chan-1", nil); err == nil {
-		t.Error("expected an error")
-	}
-}
-
 // blockingRefStore holds TournamentStillReferenced open until released.
 type blockingRefStore struct {
 	*MockStore

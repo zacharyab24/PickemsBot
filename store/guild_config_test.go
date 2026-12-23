@@ -61,13 +61,11 @@ func TestGetGuildConfig_Success(t *testing.T) {
 	seedGuild(t, "guild-1")
 
 	channel := "channel-1"
-	notif := "notif-1"
 	round := "Stage 1"
 	cfg := GuildConfig{
-		GuildID:               "guild-1",
-		Round:                 &round,
-		ResultsChannelID:      &channel,
-		NotificationChannelID: &notif,
+		GuildID:          "guild-1",
+		Round:            &round,
+		ResultsChannelID: &channel,
 	}
 	require.NoError(t, s.UpsertGuildConfig(ctx, cfg))
 
@@ -76,7 +74,6 @@ func TestGetGuildConfig_Success(t *testing.T) {
 	assert.Equal(t, "guild-1", got.GuildID)
 	assert.Equal(t, "Stage 1", *got.Round)
 	assert.Equal(t, "channel-1", *got.ResultsChannelID)
-	assert.Equal(t, "notif-1", *got.NotificationChannelID)
 }
 
 func TestGetGuildConfig_IncludesTournamentName(t *testing.T) {

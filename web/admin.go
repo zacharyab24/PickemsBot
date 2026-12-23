@@ -74,6 +74,12 @@ type configRow struct {
 	Round       string
 }
 
+// releaseView is the release notes setting of a guild.
+type releaseView struct {
+	ChannelID string // "" when release notes are off
+	Unlisted  bool   // the channel is not in the guild's channel list
+}
+
 // adminView is the template data shared by every admin page and partial.
 type adminView struct {
 	CSRF        string
@@ -85,6 +91,7 @@ type adminView struct {
 	Tournaments []string
 	EditChannel string   // channel id whose row is shown as an edit form
 	EditRounds  []string // rounds offered while editing that row
+	Release     releaseView
 	Error       string
 	Notice      string
 	ErrorStatus int    // set on error pages
@@ -147,6 +154,7 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux, cfg *AdminConfig) error
 	mux.HandleFunc("GET /admin/guilds/{guildID}/rounds", s.secure(s.guildRoute(s.handleRounds)))
 	mux.HandleFunc("GET /admin/guilds/{guildID}/channels", s.secure(s.guildRoute(s.handleConfigs)))
 	mux.HandleFunc("GET /admin/guilds/{guildID}/channels/{channelID}/edit", s.secure(s.guildRoute(s.handleEditChannel)))
+	mux.HandleFunc("POST /admin/guilds/{guildID}/release-notes", s.secure(s.guildRoute(s.handleSaveReleaseNotes)))
 	mux.HandleFunc("POST /admin/guilds/{guildID}/channels", s.secure(s.guildRoute(s.handleSaveChannel)))
 	mux.HandleFunc("POST /admin/guilds/{guildID}/channels/{channelID}/remove", s.secure(s.guildRoute(s.handleRemoveChannel)))
 	return nil
@@ -298,6 +306,10 @@ func (s *Server) guildView(ctx context.Context, sess store.AdminSession, guild s
 	if err != nil {
 		return adminView{}, err
 	}
+	releaseChannel, err := s.api.ReleaseChannel(ctx, guild.ID)
+	if err != nil {
+		return adminView{}, err
+	}
 
 	names := make(map[string]string, len(channels))
 	for _, c := range channels {
@@ -328,6 +340,7 @@ func (s *Server) guildView(ctx context.Context, sess store.AdminSession, guild s
 		Rows:        rows,
 		Channels:    channels,
 		Tournaments: tournaments,
+		Release:     newReleaseView(channels, releaseChannel),
 	}
 	for _, row := range rows {
 		if row.ChannelID != editChannel {
@@ -432,6 +445,48 @@ func (s *Server) handleSaveChannel(w http.ResponseWriter, r *http.Request, sess 
 	s.logger().Info("admin page saved channel config", "guild_id", guild.ID, "channel_id", channelID, "user_id", sess.UserID)
 	w.Header().Set("X-Saved", "1")
 	s.renderConfigs(w, r, sess, guild, channels, "Saved.", "")
+}
+
+func newReleaseView(channels []app.ChannelInfo, channelID string) releaseView {
+	return releaseView{ChannelID: channelID, Unlisted: channelID != "" && !channelInList(channels, channelID)}
+}
+
+// handleSaveReleaseNotes sets the guild's release notes channel, or turns
+// release notes off when no channel is chosen.
+func (s *Server) handleSaveReleaseNotes(w http.ResponseWriter, r *http.Request, sess store.AdminSession, guild store.AdminGuild) {
+	if err := r.ParseForm(); err != nil {
+		s.errorPage(w, r, http.StatusBadRequest, "That request could not be understood.", "/admin/", "Back to servers")
+		return
+	}
+	fail := func(msg string, err error) {
+		s.logger().Error(msg, "guild_id", guild.ID, "error", err)
+		s.errorPage(w, r, http.StatusInternalServerError, "Something went wrong on our side. Try again in a moment.", "/admin/", "Back to servers")
+	}
+	channels, err := s.admin.directory.GuildChannels(r.Context(), guild.ID)
+	if err != nil {
+		fail("failed to list guild channels", err)
+		return
+	}
+	current, err := s.api.ReleaseChannel(r.Context(), guild.ID)
+	if err != nil {
+		fail("failed to get release notes channel", err)
+		return
+	}
+
+	view := adminView{Guild: guild, Channels: channels}
+	channelID := r.PostForm.Get("channel_id")
+	if channelID != "" && channelID != current && !channelInList(channels, channelID) {
+		view.Release, view.Error = newReleaseView(channels, current), "That channel does not belong to this server."
+		s.render(w, "guild", "release_response", view)
+		return
+	}
+	if err := s.api.SetReleaseChannel(r.Context(), guild.ID, channelID); err != nil {
+		fail("failed to save release notes channel", err)
+		return
+	}
+	s.logger().Info("admin page saved release notes channel", "guild_id", guild.ID, "channel_id", channelID, "user_id", sess.UserID)
+	view.Release, view.Notice = newReleaseView(channels, channelID), "Saved."
+	s.render(w, "guild", "release_response", view)
 }
 
 func (s *Server) handleRemoveChannel(w http.ResponseWriter, r *http.Request, sess store.AdminSession, guild store.AdminGuild) {
