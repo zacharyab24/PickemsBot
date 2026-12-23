@@ -1,4 +1,5 @@
-// Admin page behaviour: clears the add-channel form after a save, and turns
+// Admin page behaviour: clears the add-channel form after a save, blocks saving
+// while the rounds of a newly picked tournament load, and turns
 // failed htmx requests into a visible message instead of a silent no-op.
 (function () {
   function flash(message) {
@@ -15,6 +16,29 @@
     if (status >= 500) return 'Something went wrong on the server. Try again, and check the bot logs if it keeps happening.';
     return 'The request failed. Reload the page and try again.';
   }
+
+  // Replaces the round choices with a placeholder, which the form cannot submit.
+  function blockRound(tournament, text) {
+    var round = document.querySelector(tournament.getAttribute('hx-target'));
+    if (!round) return;
+    var option = document.createElement('option');
+    option.value = '';
+    option.disabled = true;
+    option.selected = true;
+    option.textContent = text;
+    round.replaceChildren(option);
+    if (round._comboRebuild) round._comboRebuild();
+  }
+
+  document.addEventListener('change', function (e) {
+    if (e.target.matches('select[data-rounds]')) blockRound(e.target, 'Loading rounds...');
+  });
+  ['htmx:responseError', 'htmx:sendError', 'htmx:timeout'].forEach(function (name) {
+    document.addEventListener(name, function (e) {
+      var elt = e.detail.elt;
+      if (elt && elt.matches('select[data-rounds]')) blockRound(elt, 'Could not load rounds, pick the tournament again');
+    });
+  });
 
   document.addEventListener('htmx:responseError', function (e) {
     flash(messageFor(e.detail.xhr.status));

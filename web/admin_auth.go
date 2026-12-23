@@ -114,6 +114,11 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.admin.callbacks.Allow() {
+		s.logger().Warn("admin sign-in rate limited")
+		s.errorPage(w, r, http.StatusTooManyRequests, "Too many sign-ins right now. Try again in a minute.", "/admin/login", "Sign in again")
+		return
+	}
 	token, err := s.admin.oauth.exchangeCode(ctx, code)
 	if err != nil {
 		s.logger().Warn("oauth code exchange failed", "error", err)
@@ -134,7 +139,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		s.errorPage(w, r, http.StatusBadGateway, "Discord did not complete the sign-in. Try again.", "/admin/login", "Sign in again")
 		return
 	}
-	botGuilds, err := s.admin.directory.BotGuilds()
+	botGuilds, err := s.admin.directory.BotGuilds(ctx)
 	if err != nil {
 		s.logger().Error("failed to list bot guilds", "error", err)
 		s.errorPage(w, r, http.StatusBadGateway, "Discord did not complete the sign-in. Try again.", "/admin/login", "Sign in again")

@@ -1,8 +1,11 @@
 package bot
 
 import (
+	"context"
 	"errors"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/bwmarrin/discordgo"
 )
@@ -49,13 +52,13 @@ func (f *fakeREST) GuildThreadsActive(string, ...discordgo.RequestOption) (*disc
 
 func TestDirectory_NotConnected(t *testing.T) {
 	b := &Bot{}
-	if _, err := b.BotGuilds(); !errors.Is(err, errNotConnected) {
+	if _, err := b.BotGuilds(context.Background()); !errors.Is(err, errNotConnected) {
 		t.Errorf("BotGuilds: expected errNotConnected, got %v", err)
 	}
-	if _, err := b.IsGuildAdmin("g", "u"); !errors.Is(err, errNotConnected) {
+	if _, err := b.IsGuildAdmin(context.Background(), "g", "u"); !errors.Is(err, errNotConnected) {
 		t.Errorf("IsGuildAdmin: expected errNotConnected, got %v", err)
 	}
-	if _, err := b.GuildChannels("g"); !errors.Is(err, errNotConnected) {
+	if _, err := b.GuildChannels(context.Background(), "g"); !errors.Is(err, errNotConnected) {
 		t.Errorf("GuildChannels: expected errNotConnected, got %v", err)
 	}
 }
@@ -69,7 +72,7 @@ func TestBotGuilds_PaginatesUntilShortPage(t *testing.T) {
 	b := &Bot{}
 	b.setREST(f)
 
-	got, err := b.BotGuilds()
+	got, err := b.BotGuilds(context.Background())
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -84,7 +87,7 @@ func TestBotGuilds_PaginatesUntilShortPage(t *testing.T) {
 func TestBotGuilds_Error(t *testing.T) {
 	b := &Bot{}
 	b.setREST(&fakeREST{err: errors.New("boom")})
-	if _, err := b.BotGuilds(); err == nil {
+	if _, err := b.BotGuilds(context.Background()); err == nil {
 		t.Error("expected an error")
 	}
 }
@@ -114,7 +117,7 @@ func TestIsGuildAdmin(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			b := &Bot{}
 			b.setREST(&fakeREST{guild: guild, member: &discordgo.Member{Roles: tt.roles}})
-			got, err := b.IsGuildAdmin("g1", tt.userID)
+			got, err := b.IsGuildAdmin(context.Background(), "g1", tt.userID)
 			if err != nil || got != tt.want {
 				t.Errorf("got (%v, %v), want (%v, nil)", got, err, tt.want)
 			}
@@ -129,10 +132,10 @@ func TestMemberIsAdmin_EveryoneRoleGrantsAdmin(t *testing.T) {
 	}
 }
 
-func TestIsGuildAdmin_BotNotInGuild(t *testing.T) {
+func TestIsGuildAdmin_DiscordFailureIsAnError(t *testing.T) {
 	b := &Bot{}
-	b.setREST(&fakeREST{err: errors.New("403")})
-	if got, err := b.IsGuildAdmin("g1", "u"); err == nil || got {
+	b.setREST(&fakeREST{err: errors.New("boom")})
+	if got, err := b.IsGuildAdmin(context.Background(), "g1", "u"); err == nil || got {
 		t.Errorf("expected (false, error), got (%v, %v)", got, err)
 	}
 }
@@ -153,7 +156,7 @@ func TestGuildChannels_FiltersAndSorts(t *testing.T) {
 	b := &Bot{}
 	b.setREST(f)
 
-	got, err := b.GuildChannels("g1")
+	got, err := b.GuildChannels(context.Background(), "g1")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -181,7 +184,66 @@ func TestGuildChannels_FiltersAndSorts(t *testing.T) {
 func TestGuildChannels_Error(t *testing.T) {
 	b := &Bot{}
 	b.setREST(&fakeREST{err: errors.New("boom")})
-	if _, err := b.GuildChannels("g1"); err == nil {
+	if _, err := b.GuildChannels(context.Background(), "g1"); err == nil {
 		t.Error("expected an error")
+	}
+}
+
+func TestIsGuildAdmin_NoAccessIsNotAnError(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound} {
+		b := &Bot{}
+		b.setREST(&fakeREST{err: &discordgo.RESTError{Response: &http.Response{StatusCode: status}}})
+		if got, err := b.IsGuildAdmin(context.Background(), "g1", "u"); err != nil || got {
+			t.Errorf("%d: expected (false, nil), got (%v, %v)", status, got, err)
+		}
+	}
+}
+
+func TestLookup_DisablesRateLimitRetryAndPassesContext(t *testing.T) {
+	b := &Bot{}
+	b.setREST(&fakeREST{})
+	cfg := &discordgo.RequestConfig{ShouldRetryOnRateLimit: true, Request: &http.Request{}}
+	_, err := lookup(context.Background(), b, func(_ guildREST, opts ...discordgo.RequestOption) (struct{}, error) {
+		for _, opt := range opts {
+			opt(cfg)
+		}
+		return struct{}{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ShouldRetryOnRateLimit {
+		t.Error("rate limited lookups must not retry")
+	}
+	if _, ok := cfg.Request.Context().Deadline(); !ok {
+		t.Error("lookups must carry a deadline")
+	}
+}
+
+func TestLookup_StuckCallsAreBoundedAndReleaseCallers(t *testing.T) {
+	b := &Bot{}
+	b.setREST(&fakeREST{})
+	release := make(chan struct{})
+	started := make(chan struct{}, maxConcurrentLookups+1)
+	stuck := func(guildREST, ...discordgo.RequestOption) (struct{}, error) {
+		started <- struct{}{}
+		<-release
+		return struct{}{}, nil
+	}
+
+	for i := 0; i < maxConcurrentLookups+1; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		if _, err := lookup(ctx, b, stuck); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("call %d: expected a deadline error, got %v", i, err)
+		}
+		cancel()
+	}
+	if len(started) > maxConcurrentLookups {
+		t.Errorf("expected at most %d calls to start, got %d", maxConcurrentLookups, len(started))
+	}
+
+	close(release)
+	if _, err := lookup(context.Background(), b, stuck); err != nil {
+		t.Errorf("expected slots to be freed, got %v", err)
 	}
 }

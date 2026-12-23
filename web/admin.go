@@ -22,6 +22,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"golang.org/x/time/rate"
 )
 
 //go:embed templates/*.html
@@ -33,13 +34,19 @@ var staticFS embed.FS
 const (
 	defaultSessionTTL  = 2 * time.Hour
 	configWriteTimeout = 10 * time.Second
+
+	// The callback calls Discord before the caller is authenticated, so it is
+	// limited across all callers to protect the IP the bot shares.
+	callbackInterval = time.Second
+	callbackBurst    = 10
 )
 
 // GuildDirectory is the Discord-side lookups the admin page needs; the bot implements it.
 type GuildDirectory interface {
-	BotGuilds() ([]app.GuildRef, error)
-	IsGuildAdmin(guildID, userID string) (bool, error)
-	GuildChannels(guildID string) ([]app.ChannelInfo, error)
+	BotGuilds(ctx context.Context) ([]app.GuildRef, error)
+	// IsGuildAdmin errors only when Discord could not be asked.
+	IsGuildAdmin(ctx context.Context, guildID, userID string) (bool, error)
+	GuildChannels(ctx context.Context, guildID string) ([]app.ChannelInfo, error)
 }
 
 // AdminConfig enables the admin pages. A nil *AdminConfig leaves them disabled.
@@ -57,6 +64,7 @@ type adminState struct {
 	sessionTTL    time.Duration
 	secureCookies bool
 	pages         map[string]*template.Template
+	callbacks     *rate.Limiter
 }
 
 type configRow struct {
@@ -103,6 +111,7 @@ func newAdminState(cfg *AdminConfig) (*adminState, error) {
 		sessionTTL:    ttl,
 		secureCookies: redirect.Scheme == "https",
 		pages:         make(map[string]*template.Template),
+		callbacks:     rate.NewLimiter(rate.Every(callbackInterval), callbackBurst),
 	}
 	for _, name := range []string{"login", "index", "guild", "error"} {
 		t, err := template.ParseFS(templateFS, "templates/layout.html", "templates/partials.html", "templates/"+name+".html")
@@ -207,7 +216,7 @@ func (s *Server) handleAdminIndex(w http.ResponseWriter, r *http.Request) {
 type guildHandler func(w http.ResponseWriter, r *http.Request, sess store.AdminSession, guild store.AdminGuild)
 
 // guildRoute checks the session, CSRF on writes, and live Discord admin status.
-// Failures are a 404 so guild existence is not leaked.
+// A guild the caller does not administer is a 404 so its existence is not leaked.
 func (s *Server) guildRoute(h guildHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		sess, _, ok := s.currentSession(r)
@@ -233,11 +242,13 @@ func (s *Server) guildRoute(h guildHandler) http.HandlerFunc {
 			return
 		}
 
-		isAdmin, err := s.admin.directory.IsGuildAdmin(guildID, sess.UserID)
+		isAdmin, err := s.admin.directory.IsGuildAdmin(r.Context(), guildID, sess.UserID)
 		if err != nil {
 			s.logger().Warn("admin check against discord failed", "guild_id", guildID, "error", err)
+			s.errorPage(w, r, http.StatusServiceUnavailable, "Discord is not responding right now. Try again in a moment.", "/admin/", "Back to servers")
+			return
 		}
-		if err != nil || !isAdmin {
+		if !isAdmin {
 			s.errorPage(w, r, http.StatusNotFound, "That server was not found, or you are not an administrator of it.", "/admin/", "Back to servers")
 			return
 		}
@@ -261,7 +272,7 @@ func (s *Server) unauthenticated(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGuildPage(w http.ResponseWriter, r *http.Request, sess store.AdminSession, guild store.AdminGuild) {
-	view, err := s.guildView(r.Context(), sess, guild, "")
+	view, err := s.guildView(r.Context(), sess, guild, nil, "")
 	if err != nil {
 		s.logger().Error("failed to load guild page", "guild_id", guild.ID, "error", err)
 		s.errorPage(w, r, http.StatusInternalServerError, "Something went wrong on our side. Try again in a moment.", "/admin/", "Back to servers")
@@ -271,10 +282,13 @@ func (s *Server) handleGuildPage(w http.ResponseWriter, r *http.Request, sess st
 }
 
 // guildView loads everything the guild page and its configs partial display.
-func (s *Server) guildView(ctx context.Context, sess store.AdminSession, guild store.AdminGuild, editChannel string) (adminView, error) {
-	channels, err := s.admin.directory.GuildChannels(guild.ID)
-	if err != nil {
-		return adminView{}, err
+// A nil channels is fetched from Discord.
+func (s *Server) guildView(ctx context.Context, sess store.AdminSession, guild store.AdminGuild, channels []app.ChannelInfo, editChannel string) (adminView, error) {
+	if channels == nil {
+		var err error
+		if channels, err = s.admin.directory.GuildChannels(ctx, guild.ID); err != nil {
+			return adminView{}, err
+		}
 	}
 	cfgs, err := s.api.ListConfigs(ctx, guild.ID)
 	if err != nil {
@@ -330,8 +344,9 @@ func (s *Server) guildView(ctx context.Context, sess store.AdminSession, guild s
 }
 
 // renderConfigs re-renders the channels partial with an optional message.
-func (s *Server) renderConfigs(w http.ResponseWriter, r *http.Request, sess store.AdminSession, guild store.AdminGuild, notice, errMsg string) {
-	view, err := s.guildView(r.Context(), sess, guild, "")
+// channels is passed on to guildView.
+func (s *Server) renderConfigs(w http.ResponseWriter, r *http.Request, sess store.AdminSession, guild store.AdminGuild, channels []app.ChannelInfo, notice, errMsg string) {
+	view, err := s.guildView(r.Context(), sess, guild, channels, "")
 	if err != nil {
 		s.logger().Error("failed to load guild configs", "guild_id", guild.ID, "error", err)
 		s.errorPage(w, r, http.StatusInternalServerError, "Something went wrong on our side. Try again in a moment.", "/admin/", "Back to servers")
@@ -342,11 +357,11 @@ func (s *Server) renderConfigs(w http.ResponseWriter, r *http.Request, sess stor
 }
 
 func (s *Server) handleConfigs(w http.ResponseWriter, r *http.Request, sess store.AdminSession, guild store.AdminGuild) {
-	s.renderConfigs(w, r, sess, guild, "", "")
+	s.renderConfigs(w, r, sess, guild, nil, "", "")
 }
 
 func (s *Server) handleEditChannel(w http.ResponseWriter, r *http.Request, sess store.AdminSession, guild store.AdminGuild) {
-	view, err := s.guildView(r.Context(), sess, guild, r.PathValue("channelID"))
+	view, err := s.guildView(r.Context(), sess, guild, nil, r.PathValue("channelID"))
 	if err != nil {
 		s.logger().Error("failed to load guild configs", "guild_id", guild.ID, "error", err)
 		s.errorPage(w, r, http.StatusInternalServerError, "Something went wrong on our side. Try again in a moment.", "/admin/", "Back to servers")
@@ -372,11 +387,11 @@ func (s *Server) handleSaveChannel(w http.ResponseWriter, r *http.Request, sess 
 	}
 	channelID, tournament, round := r.PostForm.Get("channel_id"), r.PostForm.Get("tournament"), r.PostForm.Get("round")
 	if channelID == "" || tournament == "" || round == "" {
-		s.renderConfigs(w, r, sess, guild, "", "Choose a channel, tournament and round.")
+		s.renderConfigs(w, r, sess, guild, nil, "", "Choose a channel, tournament and round.")
 		return
 	}
 
-	channels, err := s.admin.directory.GuildChannels(guild.ID)
+	channels, err := s.admin.directory.GuildChannels(r.Context(), guild.ID)
 	if err != nil {
 		s.logger().Error("failed to list guild channels", "guild_id", guild.ID, "error", err)
 		s.errorPage(w, r, http.StatusInternalServerError, "Something went wrong on our side. Try again in a moment.", "/admin/", "Back to servers")
@@ -389,12 +404,12 @@ func (s *Server) handleSaveChannel(w http.ResponseWriter, r *http.Request, sess 
 		return
 	}
 	if configured && r.PostForm.Get("edit") != "1" {
-		s.renderConfigs(w, r, sess, guild, "", "That channel is already configured. Use Edit to change it.")
+		s.renderConfigs(w, r, sess, guild, channels, "", "That channel is already configured. Use Edit to change it.")
 		return
 	}
 	// A configured channel can be missing from the list, e.g. an archived thread.
 	if !configured && !channelInList(channels, channelID) {
-		s.renderConfigs(w, r, sess, guild, "", "That channel does not belong to this server.")
+		s.renderConfigs(w, r, sess, guild, channels, "", "That channel does not belong to this server.")
 		return
 	}
 
@@ -403,33 +418,45 @@ func (s *Server) handleSaveChannel(w http.ResponseWriter, r *http.Request, sess 
 	if _, err := s.api.SetConfigTournament(ctx, guild.ID, channelID, tournament, round); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			s.renderConfigs(w, r, sess, guild, "", "That tournament is already tracked in another channel of this server.")
+			s.renderConfigs(w, r, sess, guild, channels, "", "That tournament is already tracked in another channel of this server.")
 			return
 		}
 		s.logger().Warn("failed to save channel config", "guild_id", guild.ID, "channel_id", channelID, "error", err)
 		if errors.Is(err, pgx.ErrNoRows) {
-			s.renderConfigs(w, r, sess, guild, "", "That tournament and round was not found. It may have finished or been removed.")
+			s.renderConfigs(w, r, sess, guild, channels, "", "That tournament and round was not found. It may have finished or been removed.")
 			return
 		}
-		s.renderConfigs(w, r, sess, guild, "", "Could not save. Try again, and check the bot logs if it keeps failing.")
+		s.renderConfigs(w, r, sess, guild, channels, "", "Could not save. Try again, and check the bot logs if it keeps failing.")
 		return
 	}
 	s.logger().Info("admin page saved channel config", "guild_id", guild.ID, "channel_id", channelID, "user_id", sess.UserID)
 	w.Header().Set("X-Saved", "1")
-	s.renderConfigs(w, r, sess, guild, "Saved.", "")
+	s.renderConfigs(w, r, sess, guild, channels, "Saved.", "")
 }
 
 func (s *Server) handleRemoveChannel(w http.ResponseWriter, r *http.Request, sess store.AdminSession, guild store.AdminGuild) {
 	channelID := r.PathValue("channelID")
+	// RemoveConfig keeps a lock per channel id, so only known ids may reach it.
+	configured, err := s.channelConfigured(r.Context(), guild.ID, channelID)
+	if err != nil {
+		s.logger().Error("failed to list guild configs", "guild_id", guild.ID, "error", err)
+		s.errorPage(w, r, http.StatusInternalServerError, "Something went wrong on our side. Try again in a moment.", "/admin/", "Back to servers")
+		return
+	}
+	if !configured {
+		s.renderConfigs(w, r, sess, guild, nil, "", "That channel is not configured.")
+		return
+	}
+
 	ctx, cancel := configWriteContext(r)
 	defer cancel()
 	if err := s.api.RemoveConfig(ctx, guild.ID, channelID); err != nil {
 		s.logger().Error("failed to remove channel config", "guild_id", guild.ID, "channel_id", channelID, "error", err)
-		s.renderConfigs(w, r, sess, guild, "", "Could not remove that channel.")
+		s.renderConfigs(w, r, sess, guild, nil, "", "Could not remove that channel.")
 		return
 	}
 	s.logger().Info("admin page removed channel config", "guild_id", guild.ID, "channel_id", channelID, "user_id", sess.UserID)
-	s.renderConfigs(w, r, sess, guild, "Removed.", "")
+	s.renderConfigs(w, r, sess, guild, nil, "Removed.", "")
 }
 
 // configWriteContext outlives a client disconnect, so a config change and the

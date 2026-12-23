@@ -16,6 +16,7 @@ import (
 	"pickems-bot/store"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"golang.org/x/time/rate"
 )
 
 type fakeDirectory struct {
@@ -23,24 +24,30 @@ type fakeDirectory struct {
 	admins    map[string]bool // guildID -> is admin
 	adminErr  error
 	channels  []app.ChannelInfo
+
+	channelCalls int
 }
 
-func (f *fakeDirectory) BotGuilds() ([]app.GuildRef, error) { return f.botGuilds, nil }
-func (f *fakeDirectory) IsGuildAdmin(guildID, _ string) (bool, error) {
+func (f *fakeDirectory) BotGuilds(context.Context) ([]app.GuildRef, error) { return f.botGuilds, nil }
+func (f *fakeDirectory) IsGuildAdmin(_ context.Context, guildID, _ string) (bool, error) {
 	return f.admins[guildID], f.adminErr
 }
-func (f *fakeDirectory) GuildChannels(string) ([]app.ChannelInfo, error) { return f.channels, nil }
+func (f *fakeDirectory) GuildChannels(context.Context, string) ([]app.ChannelInfo, error) {
+	f.channelCalls++
+	return f.channels, nil
+}
 
 type adminEnv struct {
-	t        *testing.T
-	srv      *Server
-	handler  http.Handler
-	store    *app.MockStore
-	dir      *fakeDirectory
-	discord  *httptest.Server
-	mu       sync.Mutex
-	revoked  bool
-	tokenErr bool
+	t         *testing.T
+	srv       *Server
+	handler   http.Handler
+	store     *app.MockStore
+	dir       *fakeDirectory
+	discord   *httptest.Server
+	mu        sync.Mutex
+	revoked   bool
+	tokenErr  bool
+	exchanges int
 }
 
 func newAdminEnv(t *testing.T) *adminEnv {
@@ -51,6 +58,7 @@ func newAdminEnv(t *testing.T) *adminEnv {
 	mux.HandleFunc("/oauth2/token", func(w http.ResponseWriter, r *http.Request) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
+		e.exchanges++
 		if e.tokenErr || r.FormValue("code") != "good-code" {
 			http.Error(w, "bad", http.StatusBadRequest)
 			return
@@ -411,11 +419,11 @@ func TestGuildRoute_AccessControl(t *testing.T) {
 			t.Errorf("expected 404, got %d", rec.Code)
 		}
 	})
-	t.Run("discord lookup failure is 404", func(t *testing.T) {
+	t.Run("discord lookup failure is 503", func(t *testing.T) {
 		e.dir.adminErr = errors.New("discord down")
 		defer func() { e.dir.adminErr = nil }()
-		if rec := e.do(authed(http.MethodGet, "/admin/guilds/g1", "", c, "")); rec.Code != http.StatusNotFound {
-			t.Errorf("expected 404, got %d", rec.Code)
+		if rec := e.do(authed(http.MethodGet, "/admin/guilds/g1", "", c, "")); rec.Code != http.StatusServiceUnavailable {
+			t.Errorf("expected 503, got %d", rec.Code)
 		}
 	})
 	t.Run("expired session", func(t *testing.T) {
@@ -1051,5 +1059,72 @@ func TestBuildServer_InvalidAdminKeepsWebhook(t *testing.T) {
 		if rec.Code != want {
 			t.Errorf("%s: expected %d, got %d", path, want, rec.Code)
 		}
+	}
+}
+
+func TestCallback_RateLimitedBeforeCallingDiscord(t *testing.T) {
+	e := newAdminEnv(t)
+	e.srv.admin.callbacks = rate.NewLimiter(0, 2)
+
+	callback := func() int {
+		req := httptest.NewRequest(http.MethodGet, "/admin/callback?code=junk&state=a", nil)
+		req.AddCookie(&http.Cookie{Name: stateCookie, Value: "a"})
+		return e.do(req).Code
+	}
+	for i := 0; i < 2; i++ {
+		if got := callback(); got != http.StatusBadGateway {
+			t.Errorf("callback %d: expected 502, got %d", i, got)
+		}
+	}
+	for i := 0; i < 5; i++ {
+		if got := callback(); got != http.StatusTooManyRequests {
+			t.Errorf("expected 429 over the limit, got %d", got)
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.exchanges != 2 {
+		t.Errorf("expected 2 token requests to reach Discord, got %d", e.exchanges)
+	}
+}
+
+func TestCallback_InvalidStateDoesNotUseTheLimit(t *testing.T) {
+	e := newAdminEnv(t)
+	e.srv.admin.callbacks = rate.NewLimiter(0, 1)
+
+	for i := 0; i < 3; i++ {
+		e.do(httptest.NewRequest(http.MethodGet, "/admin/callback?code=junk&state=a", nil))
+	}
+	e.login()
+}
+
+func TestRemoveChannel_UnknownChannelNeverReachesTheStore(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+
+	body := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels/made-up/remove", "", c, csrf)).Body.String()
+	if !strings.Contains(body, "not configured") || e.store.DeletedGuildConfig != nil {
+		t.Errorf("expected a rejection and no delete, got %s", body)
+	}
+}
+
+func TestRemoveChannel_ListConfigsFailureIs500(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+	e.store.ListGuildConfigsError = errors.New("boom")
+
+	rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels/chan-1/remove", "", c, csrf))
+	if rec.Code != http.StatusInternalServerError || e.store.DeletedGuildConfig != nil {
+		t.Errorf("expected 500 and no delete, got %d", rec.Code)
+	}
+}
+
+func TestSaveChannel_FetchesChannelsOnce(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+
+	e.do(authed(http.MethodPost, "/admin/guilds/g1/channels", "channel_id=chan-2&tournament=New+Event&round=Playoffs", c, csrf))
+	if e.dir.channelCalls != 1 {
+		t.Errorf("expected one channel lookup per save, got %d", e.dir.channelCalls)
 	}
 }

@@ -22,7 +22,7 @@
 {{end}}</select>
 </label>
 <label>Tournament
-<select name="tournament" data-combobox required hx-get="/admin/guilds/{{.Guild.ID}}/rounds" hx-target="#round" hx-trigger="change">
+<select name="tournament" data-combobox required hx-get="/admin/guilds/{{.Guild.ID}}/rounds" hx-target="#round" hx-trigger="change" hx-sync="this:replace" hx-disabled-elt="unset" data-rounds>
 <option value="" disabled selected>Choose a tournament</option>
 {{range .Tournaments}}<option value="{{.}}">{{.}}</option>
 {{end}}</select>
