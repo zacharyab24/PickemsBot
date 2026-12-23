@@ -21,6 +21,9 @@ type Bot struct {
 	BotToken           string
 	APIPtr             *app.App
 	session            *discordgo.Session
+	restMu             sync.RWMutex
+	rest               guildREST     // set alongside session in Run; guarded by restMu
+	lookupSlots        chan struct{} // caps concurrent directory lookups; set with rest, guarded by restMu
 	log                *slog.Logger
 	devGuildID         string // optional; if set, bot will only register commands in this guild (faster for testing)
 	setPredictionMu    sync.Mutex

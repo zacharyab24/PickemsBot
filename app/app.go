@@ -52,10 +52,15 @@ type App struct {
 	MonitoringPool    *MonitoringPool
 
 	// configLocks serialises the read-modify-write sequence in
-	// SetConfigTournament/SetConfigRound per (guildID, channelID), so two
-	// near-simultaneous /config changes for the same channel can't interleave
+	// SetConfigTournament/SetConfigRound/RemoveConfig per (guildID, channelID),
+	// so two near-simultaneous config changes for the same channel can't interleave
 	// their guild_config read with each other's write.
 	configLocks sync.Map // map[string]*sync.Mutex
+
+	// poolSyncMu serialises "is this tournament still referenced" checks with
+	// the pool change that follows, across all channels. Always acquired after
+	// a configLock, never before.
+	poolSyncMu sync.Mutex
 }
 
 func (a *App) logger() *slog.Logger {
@@ -651,6 +656,60 @@ func (a *App) SetConfigTournament(ctx context.Context, guildID, channelID, name,
 	return t, nil
 }
 
+// ListConfigs returns every channel config for a guild, for the admin page.
+func (a *App) ListConfigs(ctx context.Context, guildID string) ([]store.GuildConfig, error) {
+	cfgs, err := a.Store.ListGuildConfigs(ctx, guildID)
+	if err != nil {
+		return nil, fmt.Errorf("ListConfigs: %w", err)
+	}
+	return cfgs, nil
+}
+
+// RemoveConfig deletes the config for a guild/channel and unsubscribes its
+// tournament if no other config still references it. Removing a channel with
+// no config is a no-op.
+func (a *App) RemoveConfig(ctx context.Context, guildID, channelID string) error {
+	lock := a.configLock(guildID, channelID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	prev, err := a.Store.GetGuildConfig(ctx, guildID, channelID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("RemoveConfig: %w", err)
+	}
+
+	if err := a.Store.DeleteGuildConfig(ctx, guildID, channelID); err != nil {
+		return fmt.Errorf("RemoveConfig: %w", err)
+	}
+
+	if prev.TournamentID != nil {
+		a.poolSyncMu.Lock()
+		defer a.poolSyncMu.Unlock()
+		a.unsubscribeIfUnreferenced(ctx, *prev.TournamentID)
+	}
+	return nil
+}
+
+// SetConfigNotificationChannel sets (or clears, when notificationChannelID is
+// nil) the notification channel for a guild/channel, keeping the rest of the
+// config unchanged.
+func (a *App) SetConfigNotificationChannel(ctx context.Context, guildID, channelID string, notificationChannelID *string) error {
+	lock := a.configLock(guildID, channelID)
+	lock.Lock()
+	defer lock.Unlock()
+
+	prev, err := a.Store.GetGuildConfig(ctx, guildID, channelID)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("SetConfigNotificationChannel: %w", err)
+	}
+	return a.upsertConfigField(ctx, guildID, channelID, prev, func(c *store.GuildConfig) {
+		c.NotificationChannelID = notificationChannelID
+	})
+}
+
 // ListTournamentNames returns the distinct tournament names for the /config
 // set-tournament picklist (one entry per tournament, not per round).
 func (a *App) ListTournamentNames(ctx context.Context) ([]string, error) {
@@ -776,16 +835,28 @@ func (a *App) finishConfigChange(t store.Tournament) {
 // still points at it; on error it's left subscribed rather than risking an
 // early drop. newTournamentID is always subscribed.
 func (a *App) updatePool(ctx context.Context, prev store.GuildConfig, newTournamentID int) {
+	a.poolSyncMu.Lock()
+	defer a.poolSyncMu.Unlock()
+
 	if prev.TournamentID != nil && *prev.TournamentID != newTournamentID {
-		stillReferenced, err := a.Store.TournamentStillReferenced(ctx, *prev.TournamentID)
-		if err != nil {
-			a.logger().Warn("failed to check if tournament is still referenced, leaving it subscribed",
-				"tournament_id", *prev.TournamentID, "error", err)
-		} else if !stillReferenced {
-			a.Unsubscribe(ctx, *prev.TournamentID)
-		}
+		a.unsubscribeIfUnreferenced(ctx, *prev.TournamentID)
 	}
 	a.Subscribe(ctx, newTournamentID)
+}
+
+// unsubscribeIfUnreferenced drops a tournament from the monitoring pool unless
+// a guild_config row still points at it. If the check fails it stays
+// subscribed. Callers must hold poolSyncMu.
+func (a *App) unsubscribeIfUnreferenced(ctx context.Context, tournamentID int) {
+	stillReferenced, err := a.Store.TournamentStillReferenced(ctx, tournamentID)
+	if err != nil {
+		a.logger().Warn("failed to check if tournament is still referenced, leaving it subscribed",
+			"tournament_id", tournamentID, "error", err)
+		return
+	}
+	if !stillReferenced {
+		a.Unsubscribe(ctx, tournamentID)
+	}
 }
 
 // checkAndStoreFormat fetches the PandaScore bracket for a tournament, infers its format kind, and persists that value in the db.

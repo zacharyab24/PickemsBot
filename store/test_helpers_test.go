@@ -109,7 +109,7 @@ func cleanDB(t *testing.T) {
 	t.Helper()
 	_, err := testPool.Exec(context.Background(), `
 		TRUNCATE guilds, users, teams, team_rankings, tournaments, matches,
-		         guild_config, predictions, swiss_picks, single_elim_picks, scores
+		         guild_config, predictions, swiss_picks, single_elim_picks, scores, admin_sessions
 		RESTART IDENTITY CASCADE
 	`)
 	require.NoError(t, err)

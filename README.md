@@ -35,6 +35,13 @@ DISCORD_BETA_TOKEN=...      # used when config.toml has test = true
 POSTGRES_URI=...
 PANDASCORE_API_KEY=...      # PandaScore data, and the tournament list /config picks from
 LIQUIDPEDIADB_API_KEY=...   # only needed for Liquipedia tournaments
+
+# Admin web page (optional, disabled unless all three kinds are set)
+DISCORD_PROD_CLIENT_ID=...      # Discord application OAuth2 client id
+DISCORD_PROD_CLIENT_SECRET=...
+DISCORD_BETA_CLIENT_ID=...      # used when config.toml has test = true
+DISCORD_BETA_CLIENT_SECRET=...
+ADMIN_REDIRECT_URL=https://your.host/admin/callback
 ```
 
 You are responsible for obtaining your own API keys. See the [PandaScore](https://developers.pandascore.co) and [Liquipedia](https://liquipedia.net/api) API docs.
@@ -86,7 +93,7 @@ docker build -t pickems-bot .
 docker run --env-file .env -v "$PWD/config.toml:/app/config.toml:ro" -p 8080:8080 -p 9090:9090 pickems-bot
 ```
 
-`.env` and `config.toml` are excluded from the image (see `.dockerignore`), so they must be passed in at runtime as above. Port 8080 serves the Liquipedia webhook; port 9090 serves `/health`, `/poller` and Prometheus metrics.
+`.env` and `config.toml` are excluded from the image (see `.dockerignore`), so they must be passed in at runtime as above. Port 8080 serves the admin page (when enabled) and the Liquipedia webhook (when `data_source = "liquipedia"`); port 9090 serves `/health`, `/poller` and Prometheus metrics.
 
 ## Development
 
@@ -95,3 +102,15 @@ docker run --env-file .env -v "$PWD/config.toml:/app/config.toml:ro" -p 8080:808
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md) for version history.
+
+### Admin web page
+
+Server administrators can set which channels and threads the bot tracks, and which tournament each one follows, at `/admin/` on port 8080. It signs in with Discord OAuth and only lists servers where the user has the Administrator permission and the bot is a member. Administrator status is re-checked against Discord on every request.
+
+Setup:
+
+1. In the Discord developer portal, open your application, go to OAuth2 and add `ADMIN_REDIRECT_URL` (it must end in `/admin/callback`) as a redirect.
+2. Put the client id, client secret and redirect URL in `.env` (see above).
+3. Run migration `000007` (adds the `admin_sessions` table).
+
+Sessions last two hours and are stored server-side; only a random token is held in an `HttpOnly`, `SameSite=Lax` cookie (also `Secure` when the redirect URL is https). Serve the page over https when exposing it publicly.
