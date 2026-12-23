@@ -11,6 +11,7 @@
 <td colspan="4">
 <form hx-post="/admin/guilds/{{$.Guild.ID}}/channels" hx-target="#configs" hx-swap="innerHTML" hx-disabled-elt="find button[type=submit]">
 <input type="hidden" name="channel_id" value="{{.ChannelID}}">
+<input type="hidden" name="edit" value="1">
 <p><strong>{{.ChannelName}}</strong></p>
 <label>Tournament
 <select name="tournament" data-combobox required hx-get="/admin/guilds/{{$.Guild.ID}}/rounds" hx-target="#edit-round" hx-trigger="change">

@@ -129,7 +129,10 @@ func main() {
 	go func() {
 		if err := web.Start(webCfg); err != nil {
 			logger.Error("web server exited", "error", err)
-			os.Exit(1)
+			// The bot runs fine without the admin page, but not without the webhook.
+			if webCfg.Page != "" {
+				os.Exit(1)
+			}
 		}
 	}()
 

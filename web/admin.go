@@ -30,7 +30,10 @@ var templateFS embed.FS
 //go:embed static
 var staticFS embed.FS
 
-const defaultSessionTTL = 2 * time.Hour
+const (
+	defaultSessionTTL  = 2 * time.Hour
+	configWriteTimeout = 10 * time.Second
+)
 
 // GuildDirectory is the Discord-side lookups the admin page needs; the bot implements it.
 type GuildDirectory interface {
@@ -291,7 +294,7 @@ func (s *Server) guildView(ctx context.Context, sess store.AdminSession, guild s
 		if c.ResultsChannelID == nil {
 			continue
 		}
-		row := configRow{ChannelID: *c.ResultsChannelID, ChannelName: *c.ResultsChannelID}
+		row := configRow{ChannelID: *c.ResultsChannelID, ChannelName: "Archived or unlisted channel (" + *c.ResultsChannelID + ")"}
 		if name, ok := names[row.ChannelID]; ok {
 			row.ChannelName = name
 		}
@@ -379,12 +382,25 @@ func (s *Server) handleSaveChannel(w http.ResponseWriter, r *http.Request, sess 
 		s.errorPage(w, r, http.StatusInternalServerError, "Something went wrong on our side. Try again in a moment.", "/admin/", "Back to servers")
 		return
 	}
-	if !channelInList(channels, channelID) {
+	configured, err := s.channelConfigured(r.Context(), guild.ID, channelID)
+	if err != nil {
+		s.logger().Error("failed to list guild configs", "guild_id", guild.ID, "error", err)
+		s.errorPage(w, r, http.StatusInternalServerError, "Something went wrong on our side. Try again in a moment.", "/admin/", "Back to servers")
+		return
+	}
+	if configured && r.PostForm.Get("edit") != "1" {
+		s.renderConfigs(w, r, sess, guild, "", "That channel is already configured. Use Edit to change it.")
+		return
+	}
+	// A configured channel can be missing from the list, e.g. an archived thread.
+	if !configured && !channelInList(channels, channelID) {
 		s.renderConfigs(w, r, sess, guild, "", "That channel does not belong to this server.")
 		return
 	}
 
-	if _, err := s.api.SetConfigTournament(r.Context(), guild.ID, channelID, tournament, round); err != nil {
+	ctx, cancel := configWriteContext(r)
+	defer cancel()
+	if _, err := s.api.SetConfigTournament(ctx, guild.ID, channelID, tournament, round); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 			s.renderConfigs(w, r, sess, guild, "", "That tournament is already tracked in another channel of this server.")
@@ -405,13 +421,35 @@ func (s *Server) handleSaveChannel(w http.ResponseWriter, r *http.Request, sess 
 
 func (s *Server) handleRemoveChannel(w http.ResponseWriter, r *http.Request, sess store.AdminSession, guild store.AdminGuild) {
 	channelID := r.PathValue("channelID")
-	if err := s.api.RemoveConfig(r.Context(), guild.ID, channelID); err != nil {
+	ctx, cancel := configWriteContext(r)
+	defer cancel()
+	if err := s.api.RemoveConfig(ctx, guild.ID, channelID); err != nil {
 		s.logger().Error("failed to remove channel config", "guild_id", guild.ID, "channel_id", channelID, "error", err)
 		s.renderConfigs(w, r, sess, guild, "", "Could not remove that channel.")
 		return
 	}
 	s.logger().Info("admin page removed channel config", "guild_id", guild.ID, "channel_id", channelID, "user_id", sess.UserID)
 	s.renderConfigs(w, r, sess, guild, "Removed.", "")
+}
+
+// configWriteContext outlives a client disconnect, so a config change and the
+// monitoring pool update that follows it both complete.
+func configWriteContext(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.Context()), configWriteTimeout)
+}
+
+// channelConfigured reports whether the guild already has a config for the channel.
+func (s *Server) channelConfigured(ctx context.Context, guildID, channelID string) (bool, error) {
+	cfgs, err := s.api.ListConfigs(ctx, guildID)
+	if err != nil {
+		return false, err
+	}
+	for _, c := range cfgs {
+		if c.ResultsChannelID != nil && *c.ResultsChannelID == channelID {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func channelInList(channels []app.ChannelInfo, id string) bool {

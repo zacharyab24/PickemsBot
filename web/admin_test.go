@@ -97,7 +97,7 @@ func newAdminEnv(t *testing.T) *adminEnv {
 		channels:  []app.ChannelInfo{{ID: "chan-1", Name: "general"}, {ID: "chan-2", Name: "major"}, {ID: "th-1", Name: "general > cologne", IsThread: true}},
 	}
 
-	srv, h, err := buildServer(Config{
+	srv, h := buildServer(Config{
 		API: app.NewTestApp(e.store),
 		Admin: &AdminConfig{
 			ClientID:     "client-id",
@@ -107,9 +107,6 @@ func newAdminEnv(t *testing.T) *adminEnv {
 			SessionTTL:   time.Hour,
 		},
 	})
-	if err != nil {
-		t.Fatalf("buildServer: %v", err)
-	}
 	srv.admin.oauth.apiBase = e.discord.URL
 	e.srv, e.handler = srv, h
 	return e
@@ -174,10 +171,7 @@ func authed(method, target string, body string, c *http.Cookie, csrf string) *ht
 }
 
 func TestAdminDisabledWithoutConfig(t *testing.T) {
-	h, err := newHandler(Config{})
-	if err != nil {
-		t.Fatalf("newHandler: %v", err)
-	}
+	_, h := buildServer(Config{})
 	for _, path := range []string{"/admin/", "/static/htmx.min.js"} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
@@ -641,14 +635,14 @@ func TestHashToken_DeterministicAndDistinct(t *testing.T) {
 }
 
 func TestWebhookRoute_OnlyWhenPageSet(t *testing.T) {
-	without, _ := newHandler(Config{})
+	_, without := buildServer(Config{})
 	rec := httptest.NewRecorder()
 	without.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/webhooks/liquipedia", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Errorf("expected 404 without a Liquipedia page, got %d", rec.Code)
 	}
 
-	with, _ := newHandler(Config{Page: "Some/Page"})
+	_, with := buildServer(Config{Page: "Some/Page"})
 	rec = httptest.NewRecorder()
 	with.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/webhooks/liquipedia", nil))
 	if rec.Code == http.StatusNotFound {
@@ -669,6 +663,7 @@ func TestEditChannel_RendersFormWithCurrentValues(t *testing.T) {
 	}
 	for _, want := range []string{
 		`name="channel_id" value="chan-1"`,
+		`name="edit" value="1"`,
 		`<option value="New Event" selected>`,
 		`<option value="Finals" selected>`,
 		`<option value="Playoffs">`,
@@ -720,7 +715,7 @@ func TestEditThenSave_ChangesRoundOnly(t *testing.T) {
 	e := newAdminEnv(t)
 	c, csrf := e.login()
 
-	rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels", "channel_id=chan-1&tournament=New+Event&round=Finals", c, csrf))
+	rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels", "edit=1&channel_id=chan-1&tournament=New+Event&round=Finals", c, csrf))
 	if !strings.Contains(rec.Body.String(), "Saved.") {
 		t.Fatalf("expected saved, got %s", rec.Body.String())
 	}
@@ -921,5 +916,140 @@ func TestIndex_WithServersOffersRefresh(t *testing.T) {
 	body := e.do(authed(http.MethodGet, "/admin/", "", c, "")).Body.String()
 	if !strings.Contains(body, "Missing a server?") || !strings.Contains(body, `href="/admin/login"`) {
 		t.Error("expected a way to refresh the server list")
+	}
+}
+
+func TestSaveChannel_EditsConfiguredChannelMissingFromDiscordList(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+	archived := "archived-thread"
+	e.store.GuildConfigs[0].ResultsChannelID = &archived
+
+	page := e.do(authed(http.MethodGet, "/admin/guilds/g1", "", c, "")).Body.String()
+	if !strings.Contains(page, "Archived or unlisted channel (archived-thread)") {
+		t.Errorf("expected a readable label for the archived thread, got %s", page)
+	}
+
+	rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels", "edit=1&channel_id=archived-thread&tournament=New+Event&round=Finals", c, csrf))
+	if !strings.Contains(rec.Body.String(), "Saved.") {
+		t.Fatalf("expected saved, got %s", rec.Body.String())
+	}
+	if got := e.store.UpsertedGuildConfig; got == nil || *got.ResultsChannelID != archived || *got.TournamentID != 3 {
+		t.Errorf("unexpected upsert: %+v", got)
+	}
+}
+
+func TestSaveChannel_EditFlagDoesNotAllowForeignChannel(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+
+	body := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels", "edit=1&channel_id=other-guild-chan&tournament=New+Event&round=Finals", c, csrf)).Body.String()
+	if !strings.Contains(body, "does not belong to this server") || e.store.UpsertedGuildConfig != nil {
+		t.Errorf("expected a rejection and no write, got %s", body)
+	}
+}
+
+func TestSaveChannel_AddDoesNotOverwriteConfiguredChannel(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+
+	rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels", "channel_id=chan-1&tournament=New+Event&round=Finals", c, csrf))
+	if !strings.Contains(rec.Body.String(), "already configured") || rec.Header().Get("X-Saved") != "" {
+		t.Errorf("expected an already configured error, got %s", rec.Body.String())
+	}
+	if e.store.UpsertedGuildConfig != nil {
+		t.Error("the existing config must not be overwritten")
+	}
+}
+
+func TestSaveChannel_ListConfigsFailureIs500(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+	e.store.ListGuildConfigsError = errors.New("boom")
+
+	rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/channels", "channel_id=chan-2&tournament=New+Event&round=Finals", c, csrf))
+	if rec.Code != http.StatusInternalServerError || e.store.UpsertedGuildConfig != nil {
+		t.Errorf("expected 500 and no write, got %d", rec.Code)
+	}
+}
+
+// disconnectStore cancels the request as soon as a config write commits, and
+// records the context state seen by the pool update that follows.
+type disconnectStore struct {
+	*app.MockStore
+	disconnect context.CancelFunc
+	poolCtxErr error
+	poolCalls  int
+}
+
+func (d *disconnectStore) UpsertGuildConfig(ctx context.Context, cfg store.GuildConfig) error {
+	defer d.disconnect()
+	return d.MockStore.UpsertGuildConfig(ctx, cfg)
+}
+
+func (d *disconnectStore) DeleteGuildConfig(ctx context.Context, guildID, channelID string) error {
+	defer d.disconnect()
+	return d.MockStore.DeleteGuildConfig(ctx, guildID, channelID)
+}
+
+func (d *disconnectStore) TournamentStillReferenced(ctx context.Context, id int) (bool, error) {
+	d.poolCalls++
+	d.poolCtxErr = ctx.Err()
+	return d.MockStore.TournamentStillReferenced(ctx, id)
+}
+
+func TestConfigWrites_FinishAfterClientDisconnect(t *testing.T) {
+	cases := map[string]struct{ path, body string }{
+		"save":   {"/admin/guilds/g1/channels", "edit=1&channel_id=chan-1&tournament=New+Event&round=Finals"},
+		"remove": {"/admin/guilds/g1/channels/chan-1/remove", ""},
+	}
+	for name, tt := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newAdminEnv(t)
+			c, csrf := e.login()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ds := &disconnectStore{MockStore: e.store, disconnect: cancel}
+			e.srv.api.Store = ds
+
+			e.do(authed(http.MethodPost, tt.path, tt.body, c, csrf).WithContext(ctx))
+
+			if ctx.Err() == nil || ds.poolCalls == 0 {
+				t.Fatal("expected a disconnect followed by a pool update")
+			}
+			if ds.poolCtxErr != nil {
+				t.Errorf("the pool update must survive a disconnect, got %v", ds.poolCtxErr)
+			}
+		})
+	}
+}
+
+func TestStart_NoRoutesDoesNotOpenPort(t *testing.T) {
+	// An unusable address makes Start fail if it tries to listen.
+	const badAddr = "256.0.0.1:bad"
+	cases := map[string]*AdminConfig{
+		"admin not configured": nil,
+		"invalid redirect url": {ClientID: "c", ClientSecret: "s", RedirectURL: "x.test/admin/callback", Directory: &fakeDirectory{}},
+	}
+	for name, admin := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := Start(Config{Addr: badAddr, Admin: admin}); err != nil {
+				t.Errorf("expected nil, got %v", err)
+			}
+		})
+	}
+	if err := Start(Config{Addr: badAddr, Page: "Some/Page"}); err == nil {
+		t.Error("expected a listen error when the webhook is enabled")
+	}
+}
+
+func TestBuildServer_InvalidAdminKeepsWebhook(t *testing.T) {
+	_, h := buildServer(Config{Page: "Some/Page", Admin: &AdminConfig{RedirectURL: "bad"}})
+	for path, want := range map[string]int{"/webhooks/liquipedia": http.StatusMethodNotAllowed, "/admin/": http.StatusNotFound} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != want {
+			t.Errorf("%s: expected %d, got %d", path, want, rec.Code)
+		}
 	}
 }

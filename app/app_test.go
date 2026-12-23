@@ -1380,3 +1380,50 @@ func TestSetConfigNotificationChannel_UpsertError(t *testing.T) {
 		t.Error("expected an error")
 	}
 }
+
+// blockingRefStore holds TournamentStillReferenced open until released.
+type blockingRefStore struct {
+	*MockStore
+	checking chan struct{}
+	release  chan struct{}
+}
+
+func (b *blockingRefStore) TournamentStillReferenced(context.Context, int) (bool, error) {
+	close(b.checking)
+	<-b.release
+	return false, nil
+}
+
+func TestRemoveConfig_ConcurrentSubscribeIsNotLost(t *testing.T) {
+	mockStore := NewMockStore("swiss", "test_round")
+	mockStore.Tournaments = []store.Tournament{{ID: 1, Source: "pandascore", ExternalID: "10", SeriesID: "20", Name: "Event", Round: "test_round"}}
+	bs := &blockingRefStore{MockStore: mockStore, checking: make(chan struct{}), release: make(chan struct{})}
+	api := NewTestApp(mockStore)
+	api.Store = bs
+	api.MonitoringPool.Entries[1] = &PoolEntry{}
+
+	removed := make(chan error, 1)
+	go func() { removed <- api.RemoveConfig(bg(), testGuildID, "chan-1") }()
+	<-bs.checking
+
+	// Another channel starts tracking the tournament while the check is in flight.
+	subscribed := make(chan struct{})
+	go func() {
+		api.updatePool(bg(), store.GuildConfig{}, 1)
+		close(subscribed)
+	}()
+	select {
+	case <-subscribed:
+		t.Error("updatePool must wait for the in-flight reference check")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(bs.release)
+	if err := <-removed; err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	<-subscribed
+
+	if _, ok := api.MonitoringPool.Entries[1]; !ok {
+		t.Error("expected the tournament to stay subscribed for the other channel")
+	}
+}

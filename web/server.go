@@ -1,5 +1,5 @@
 /* server.go
- * Builds the HTTP routes (webhook, admin pages) and runs the server. Start blocks on a real listener and is not covered by tests.
+ * Builds the HTTP routes (webhook, admin pages) and runs the server. Start blocks while the server is running.
  * Author: Zachary Bower
  */
 
@@ -41,14 +41,10 @@ func (s *Server) logger() *slog.Logger {
 	return s.log
 }
 
-// newHandler builds the server's routes. The Liquipedia webhook is only
-// registered when cfg.Page is set, and the admin pages only when cfg.Admin is.
-func newHandler(cfg Config) (http.Handler, error) {
-	_, h, err := buildServer(cfg)
-	return h, err
-}
-
-func buildServer(cfg Config) (*Server, http.Handler, error) {
+// buildServer builds the server's routes. The Liquipedia webhook is only
+// registered when cfg.Page is set, and the admin pages only when cfg.Admin is
+// set and valid. An invalid admin config is logged and leaves them disabled.
+func buildServer(cfg Config) (*Server, http.Handler) {
 	var serverLog *slog.Logger
 	if cfg.Logger != nil {
 		serverLog = cfg.Logger.With("component", "web")
@@ -67,17 +63,19 @@ func buildServer(cfg Config) (*Server, http.Handler, error) {
 	}
 	if cfg.Admin != nil {
 		if err := s.registerAdminRoutes(mux, cfg.Admin); err != nil {
-			return nil, nil, err
+			s.logger().Error("admin page disabled: invalid configuration", "error", err)
 		}
 	}
-	return s, mux, nil
+	return s, mux
 }
 
-// Start initializes and starts the HTTP server with the given configuration
+// Start runs the HTTP server until it fails. It returns nil without opening a
+// port when neither the webhook nor the admin pages are enabled.
 func Start(cfg Config) error {
-	handler, err := newHandler(cfg)
-	if err != nil {
-		return err
+	s, handler := buildServer(cfg)
+	if cfg.Page == "" && s.admin == nil {
+		s.logger().Info("HTTP server not started", "reason", "no routes enabled")
+		return nil
 	}
 
 	srv := &http.Server{
@@ -87,10 +85,6 @@ func Start(cfg Config) error {
 		WriteTimeout: 20 * time.Second,
 	}
 
-	logger := cfg.Logger
-	if logger == nil {
-		logger = slog.Default()
-	}
-	logger.Info("HTTP server listening", "addr", cfg.Addr)
+	s.logger().Info("HTTP server listening", "addr", cfg.Addr)
 	return srv.ListenAndServe()
 }
