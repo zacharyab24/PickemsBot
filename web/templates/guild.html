@@ -37,12 +37,10 @@
 </section>
 
 <section>
-<h2>Notification channel</h2>
-<p class="muted">Not yet available. Match notifications are tracked in issue #71.</p>
-<label>Notification channel
-<select name="notification_channel_id" disabled>
-<option>Coming soon</option>
-</select>
-</label>
+<h2>Release notes</h2>
+<p>Post what changed in a channel each time PickemsBot updates, starting with the next update. The bot needs permission to send messages and embed links there.</p>
+<div id="release-notes">
+{{template "release_form" .}}
+</div>
 </section>
 {{end}}

@@ -377,13 +377,10 @@ func TestGuildPage_RendersConfigsAndChannels(t *testing.T) {
 		t.Fatalf("expected 200, got %d", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, want := range []string{"Old Event", "Stage 1", "#major", "(thread) general &gt; cologne", "New Event", "Coming soon"} {
+	for _, want := range []string{"Old Event", "Stage 1", "#major", "(thread) general &gt; cologne", "New Event", "Release notes"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("expected body to contain %q", want)
 		}
-	}
-	if !strings.Contains(body, `disabled`) {
-		t.Error("expected the notification channel control to be disabled")
 	}
 }
 
@@ -1126,5 +1123,71 @@ func TestSaveChannel_FetchesChannelsOnce(t *testing.T) {
 	e.do(authed(http.MethodPost, "/admin/guilds/g1/channels", "channel_id=chan-2&tournament=New+Event&round=Playoffs", c, csrf))
 	if e.dir.channelCalls != 1 {
 		t.Errorf("expected one channel lookup per save, got %d", e.dir.channelCalls)
+	}
+}
+
+func TestReleaseNotes_SaveAndTurnOff(t *testing.T) {
+	e := newAdminEnv(t)
+	e.srv.api.Release = app.Release{Version: "4.1"}
+	c, csrf := e.login()
+	save := func(body string) string {
+		return e.do(authed(http.MethodPost, "/admin/guilds/g1/release-notes", body, c, csrf)).Body.String()
+	}
+
+	body := save("channel_id=chan-2")
+	if !strings.Contains(body, "Saved.") || !strings.Contains(body, `<option value="chan-2" selected>`) || strings.Contains(body, "<html") {
+		t.Errorf("expected a saved partial with the channel selected, got %s", body)
+	}
+	want := store.ReleaseSubscription{GuildID: "g1", ChannelID: "chan-2", LastAnnouncedVersion: "4.1"}
+	if len(e.store.ReleaseSubscriptions) != 1 || e.store.ReleaseSubscriptions[0] != want {
+		t.Errorf("unexpected subscriptions: %+v", e.store.ReleaseSubscriptions)
+	}
+	if page := e.do(authed(http.MethodGet, "/admin/guilds/g1", "", c, "")).Body.String(); !strings.Contains(page, `<option value="chan-2" selected>`) {
+		t.Error("expected the guild page to show the saved channel")
+	}
+
+	if body := save("channel_id="); !strings.Contains(body, "Saved.") || len(e.store.ReleaseSubscriptions) != 0 {
+		t.Errorf("expected release notes to be off, got %s", body)
+	}
+}
+
+func TestReleaseNotes_RejectsForeignChannelButKeepsUnlistedCurrent(t *testing.T) {
+	e := newAdminEnv(t)
+	e.store.ReleaseSubscriptions = []store.ReleaseSubscription{{GuildID: "g1", ChannelID: "archived"}}
+	c, csrf := e.login()
+	save := func(channel string) string {
+		return e.do(authed(http.MethodPost, "/admin/guilds/g1/release-notes", "channel_id="+channel, c, csrf)).Body.String()
+	}
+
+	if body := save("other-guild-chan"); !strings.Contains(body, "does not belong to this server") || e.store.ReleaseSubscriptions[0].ChannelID != "archived" {
+		t.Errorf("expected a rejection, got %s", body)
+	}
+	if body := save("archived"); !strings.Contains(body, "Saved.") || !strings.Contains(body, "unlisted channel (archived)") {
+		t.Errorf("expected the current channel to be kept, got %s", body)
+	}
+}
+
+func TestReleaseNotes_RequiresCSRFAndAdmin(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+
+	if rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/release-notes", "channel_id=chan-1", c, "")); rec.Code != http.StatusForbidden {
+		t.Errorf("no csrf token: expected 403, got %d", rec.Code)
+	}
+	if rec := e.do(authed(http.MethodPost, "/admin/guilds/g2/release-notes", "channel_id=chan-1", c, csrf)); rec.Code != http.StatusNotFound {
+		t.Errorf("other guild: expected 404, got %d", rec.Code)
+	}
+	if len(e.store.ReleaseSubscriptions) != 0 {
+		t.Error("nothing should be saved")
+	}
+}
+
+func TestReleaseNotes_StoreErrorIs500(t *testing.T) {
+	e := newAdminEnv(t)
+	c, csrf := e.login()
+	e.store.ReleaseError = errors.New("boom")
+
+	if rec := e.do(authed(http.MethodPost, "/admin/guilds/g1/release-notes", "channel_id=chan-1", c, csrf)); rec.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500, got %d", rec.Code)
 	}
 }

@@ -36,6 +36,8 @@ type MockStore struct {
 	UpsertedGuildConfig *store.GuildConfig
 	// GuildConfigs is returned by ListGuildConfigs.
 	GuildConfigs []store.GuildConfig
+	// ReleaseSubscriptions backs the release notification methods.
+	ReleaseSubscriptions []store.ReleaseSubscription
 	// AdminSessions backs the admin session methods, keyed by token hash.
 	AdminSessions map[string]store.AdminSession
 	// DeletedGuildConfig records the (guildID, channelID) last passed to DeleteGuildConfig.
@@ -53,6 +55,7 @@ type MockStore struct {
 	ListGuildConfigsError          error
 	CreateAdminSessionError        error
 	DeleteGuildConfigError         error
+	ReleaseError                   error // returned by every release notification method
 	TournamentStillReferencedError error
 	ListTrackedTournamentIDsError  error
 	EnsureScheduledMatchesError    error
@@ -150,6 +153,53 @@ func (m *MockStore) ListGuildConfigs(ctx context.Context, guildID string) ([]sto
 func (m *MockStore) DeleteGuildConfig(ctx context.Context, guildID, channelID string) error {
 	m.DeletedGuildConfig = &[2]string{guildID, channelID}
 	return m.DeleteGuildConfigError
+}
+
+// GetReleaseChannel implements store.Interface.
+func (m *MockStore) GetReleaseChannel(_ context.Context, guildID string) (string, error) {
+	for _, sub := range m.ReleaseSubscriptions {
+		if sub.GuildID == guildID {
+			return sub.ChannelID, m.ReleaseError
+		}
+	}
+	return "", m.ReleaseError
+}
+
+// SetReleaseChannel implements store.Interface.
+func (m *MockStore) SetReleaseChannel(_ context.Context, guildID, channelID, currentVersion string) error {
+	if m.ReleaseError != nil {
+		return m.ReleaseError
+	}
+	for i, sub := range m.ReleaseSubscriptions {
+		if sub.GuildID != guildID {
+			continue
+		}
+		if channelID == "" {
+			m.ReleaseSubscriptions = append(m.ReleaseSubscriptions[:i], m.ReleaseSubscriptions[i+1:]...)
+		} else {
+			m.ReleaseSubscriptions[i].ChannelID = channelID
+		}
+		return nil
+	}
+	if channelID != "" {
+		m.ReleaseSubscriptions = append(m.ReleaseSubscriptions, store.ReleaseSubscription{GuildID: guildID, ChannelID: channelID, LastAnnouncedVersion: currentVersion})
+	}
+	return nil
+}
+
+// ListReleaseSubscriptions implements store.Interface.
+func (m *MockStore) ListReleaseSubscriptions(context.Context) ([]store.ReleaseSubscription, error) {
+	return m.ReleaseSubscriptions, m.ReleaseError
+}
+
+// MarkReleaseAnnounced implements store.Interface.
+func (m *MockStore) MarkReleaseAnnounced(_ context.Context, guildID, version string) error {
+	for i := range m.ReleaseSubscriptions {
+		if m.ReleaseSubscriptions[i].GuildID == guildID {
+			m.ReleaseSubscriptions[i].LastAnnouncedVersion = version
+		}
+	}
+	return m.ReleaseError
 }
 
 // CreateAdminSession implements store.Interface.

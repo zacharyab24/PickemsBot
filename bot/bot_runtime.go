@@ -9,6 +9,7 @@
 package bot
 
 import (
+	"context"
 	"os"
 	"os/signal"
 
@@ -32,6 +33,8 @@ func (b *Bot) Run() error {
 	// register handlers for slash commands and component interactions
 	b.registerSlashCommands(discord)
 	discord.AddHandler(b.newInteraction)
+
+	go b.announceRelease(context.Background(), discord)
 
 	// keep bot running until there is NO os interruption (ctrl + C)
 	b.logger().Info("Pickems Bot started")
@@ -144,6 +147,23 @@ func (b *Bot) registerSlashCommands(discord *discordgo.Session) {
 						Description:  "Round/stage to track (only rounds for the configured tournament are offered)",
 						Autocomplete: true,
 						Required:     true,
+					},
+				},
+			},
+			{
+				Type:        discordgo.ApplicationCommandOptionSubCommand,
+				Name:        "release-notes",
+				Description: "Post what changed when PickemsBot updates. Leave the channel empty to turn it off",
+				Options: []*discordgo.ApplicationCommandOption{
+					{
+						Type:        discordgo.ApplicationCommandOptionChannel,
+						Name:        "channel",
+						Description: "Channel to post release notes in, for the whole server",
+						ChannelTypes: []discordgo.ChannelType{
+							discordgo.ChannelTypeGuildText,
+							discordgo.ChannelTypeGuildNews,
+							discordgo.ChannelTypeGuildPublicThread,
+						},
 					},
 				},
 			},

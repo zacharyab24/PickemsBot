@@ -8,6 +8,7 @@ Match data comes from [PandaScore](https://pandascore.co) (polled) or [Liquipedi
 Each channel follows its own tournament and round, chosen with `/config`. Predictions and leaderboards are per server.
 
 - `/config view | set-tournament | set-round`: choose which tournament and round this channel tracks. Requires the Manage Server permission. Nothing else works in a channel until it is configured.
+- `/config release-notes`: post what changed in a channel each time the bot updates. Off by default; leave the channel empty to turn it off. Applies to the whole server.
 - `/set`: set your Pick'Ems from a form of team dropdowns. Swiss stages ask for two 3-0 teams, six advancing teams and two 0-3 teams; single elimination asks for the winner, runner-up and both 3rd/4th place teams.
 - `/check [user]`: show your Pick'Ems, or another user's, and how they are scoring.
 - `/leaderboard`: rank everyone in this server by correct picks. There is no tiebreaker.
@@ -101,7 +102,7 @@ docker run --env-file .env -v "$PWD/config.toml:/app/config.toml:ro" -p 8080:808
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for version history.
+See [CHANGELOG.md](CHANGELOG.md) for version history. It is built into the bot: when the top `## <version>` entry is newer than the last one a server was told about, the bot posts it on startup to servers that turned on release notes. A release without a new entry is not announced. Long entries are cut to about 3500 characters, so put the highlights first.
 
 ### Admin web page
 

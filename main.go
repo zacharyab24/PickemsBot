@@ -12,6 +12,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"fmt"
 	"log/slog"
 	"os"
@@ -25,6 +26,9 @@ import (
 
 	"github.com/joho/godotenv"
 )
+
+//go:embed CHANGELOG.md
+var changelog string
 
 func main() {
 	startTime := time.Now()
@@ -61,6 +65,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer apiInstance.Store.Close()
+	apiInstance.Release = app.LatestRelease(changelog)
 
 	// Background ingestion jobs keep the tournament catalog (/config picklist)
 	// and VRS rankings fresh, independent of the live-match poller.
